@@ -1,0 +1,2846 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Magnet Sandbox</title>
+<style>
+  html, body { margin: 0; padding: 0; overflow: hidden; background: rgb(230, 240, 250); }
+  canvas { display: block; }
+</style>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/p5.js/1.9.4/p5.min.js"></script>
+</head>
+<body>
+<script>
+let magnets = [];
+let physicsEnabled = false;
+let gravityEnabled = false;
+let railsEnabled = false;
+let showUI = true;
+
+let draggedMagnet = null;
+let rotatingMagnet = null;
+let activeMagnet = null;
+let dragOffsetX = 0;
+let dragOffsetY = 0;
+
+let addBtn, delBtn, flipBtn, physBtn, gravBtn, railBtn, presetBtn, pulseBtn, uiBtn, levelsBtn;
+let strDownBtn, strUpBtn, pinBtn, angleBox, trackBtn;
+let isEditingAngle = false;
+let typedAngleStr = "";
+
+let trainMagnet = null;   // the powered locomotive car, when the preset is loaded
+let trainCars = [];       // every car of the maglev train, left to right
+let couplings = [];       // springy links between neighbouring cars: { a, b, rest }
+let trackTopY = 0;        // top edge of the maglev guideway magnets
+let fieldMode = 0;          // field lines: 0 = from loose magnets, 1 = also from guideway magnets, 2 = hidden
+const FIELD_LABELS = ["Field lines: ON (T)", "Field lines: +track (T)", "Field lines: OFF (T)"];
+function cycleFieldMode() {
+    fieldMode = (fieldMode + 1) % 3;
+    // "+track" only means something when there's a guideway on screen.
+    if (fieldMode === 1 && !magnets.some(m => m.isTrack)) { fieldMode = 2; }
+}
+let motorState = 0;       // -1 / 0 / +1: which way the linear motor is pushing (for the HUD)
+let braking = false;
+let leadDir = 1;           // which end of the train is in front (+1 right, -1 left)
+let infiniteTrack = false; // maglev mode: the view follows the train and the guideway wraps around
+let scrollOffset = 0;      // how far the world has scrolled past (px), for the odometer and scenery
+let trackPeriod = 0;       // length of one full wrap of the guideway (px)
+// Real gravity. The HUD's scale is 100 px = 1 m and 60 frames = 1 s, so
+// 9.81 m/s^2 is 9.81 * 100 / 60^2 = 0.2725 px/frame^2.
+const G_PX = 9.81 * 100 / 3600;
+let TRACK_STRENGTH = 74;       // guideway magnets, tuned so the train rides at TRAIN_RIDE under real gravity
+let ZONE_DAMP = 0.94;          // eddy-current damping near the guideway (per frame, vertical)
+let AIR_DAMP = 0.999;          // air drag away from it
+const LV_TRACK_STRENGTH = 60;  // the parkour levels keep their own tuning
+const TRAIN_RIDE = 89;         // train centre height above the guideway at equilibrium
+let MAX_TRAIN_SPEED = 15;    // the motor cuts out at this speed (px/frame)
+let COIL_STRENGTH = 300;     // strength of a fully energised propulsion coil
+let BRAKE_DECEL = 0.3;        // speed shed per frame by each car while braking
+const COIL_REACH = 80;         // coils within this distance of the locomotive get energised
+const COUPLING_K = 0.05;       // coupling spring stiffness
+const COUPLING_DAMP = 0.12;    // coupling damping
+
+let strLabel;
+let uiBottom = 72;        // y of the bottom edge of the toolbar (recomputed by layoutUI)
+let sceneReady = false;   // the default scene waits until the canvas has a real size
+let fieldCache = [];      // cached field-line polylines
+let fieldKey = "";        // scene signature the cache was built for
+
+function setup() {
+    createCanvas(windowWidth, windowHeight);
+    angleMode(DEGREES);
+
+    // Top row UI Buttons (positions are filled in by layoutUI)
+    addBtn    = { w: 62,  h: 28, label: "+ Add" };
+    delBtn    = { w: 62,  h: 28, label: "Delete" };
+    flipBtn   = { w: 66,  h: 28, label: "Flip (F)" };
+    physBtn   = { w: 94,  h: 28, label: "Physics: OFF" };
+    gravBtn   = { w: 92,  h: 28, label: "Gravity: OFF" };
+    railBtn   = { w: 82,  h: 28, label: "Rails: OFF" };
+    presetBtn = { w: 102, h: 28, label: "Maglev Preset" };
+    pulseBtn  = { w: 104, h: 28, label: "Boost (Space)" };
+    uiBtn     = { w: 80,  h: 28, label: "Hide UI (H)" };
+    levelsBtn = { w: 112, h: 28, label: "🏁 Parkour Levels" };
+
+    // Second row UI controls
+    strDownBtn = { w: 28,  h: 26, label: "-" };
+    strLabel   = { w: 94,  h: 26 };
+    strUpBtn   = { w: 28,  h: 26, label: "+" };
+    pinBtn     = { w: 86,  h: 26, label: "Pin (L)" };
+    trackBtn   = { w: 142, h: 26, label: FIELD_LABELS[0] };
+    angleBox   = { w: 112, h: 26 };
+
+    layoutUI();
+    if (width > 0 && height > 0) { initScene(); }
+}
+
+// Default two-magnet scene. Deferred until the canvas has a size, otherwise
+// both magnets end up stacked at (0, 0) when the page loads in a hidden frame.
+function initScene() {
+    magnets = [
+        new BarMagnet(width / 2, height / 3, 40, 100, 270),
+        new BarMagnet(width / 2, 2 * height / 3, 40, 100, 90)
+    ];
+    activeMagnet = magnets.at(0);
+    infiniteTrack = false;
+    sceneReady = true;
+}
+
+// Flow the toolbar into as many rows as the window width needs.
+function layoutUI() {
+    uiBtn.x = width - uiBtn.w - 12;
+    uiBtn.y = 12;
+
+    let flow = (items, startY, rowH, maxX) => {
+        let x = 12, y = startY;
+        for (let i = 0; i < items.length; i++) {
+            let it = items[i];
+            if (x + it.w > maxX && x > 12) { x = 12; y += rowH; }
+            it.x = x;
+            it.y = y;
+            x += it.w + it.gap;
+        }
+        return y;
+    };
+
+    let top = [addBtn, delBtn, flipBtn, physBtn, gravBtn, railBtn, presetBtn, pulseBtn, levelsBtn];
+    top.forEach(b => b.gap = 6);
+    let lastTopY = flow(top, 12, 34, uiBtn.x - 8);
+
+    let second = [strDownBtn, strLabel, strUpBtn, pinBtn, angleBox, trackBtn];
+    strDownBtn.gap = 4; strLabel.gap = 4; strUpBtn.gap = 8; pinBtn.gap = 8; angleBox.gap = 8; trackBtn.gap = 8;
+    let lastY = flow(second, lastTopY + 34, 32, width - 12);
+
+    uiBottom = lastY + 26;
+}
+
+function loadMaglevPreset() {
+    magnets = [];
+    couplings = [];
+    let trackY = height - 85;
+    let trackMagW = 36, trackMagH = 70;
+    let spacing = 52;
+    trackTopY = trackY - trackMagH / 2;
+
+    // 1. Pinned guideway magnets (North facing UP = 0 deg). They levitate the
+    //    train, and each doubles as a propulsion coil. There are a few more than
+    //    fit on screen: as the world scrolls, ones that leave one edge are moved
+    //    round to the other, so the guideway never ends.
+    let count = ceil(width / spacing) + 6;
+    let startX = width / 2 - ((count - 1) * spacing) / 2;
+    trackPeriod = count * spacing;
+    scrollOffset = 0;
+    infiniteTrack = true;
+    for (let i = 0; i < count; i++) {
+        let trackMag = new BarMagnet(startX + i * spacing, trackY, trackMagW, trackMagH, 0);
+        trackMag.strength = TRACK_STRENGTH;
+        trackMag.pinned = true;
+        trackMag.isTrack = true;
+        magnets.push(trackMag);
+    }
+
+    let rideY = trackTopY - TRAIN_RIDE;
+
+    // 2. The train: a few levitating cars (N facing DOWN = 180 deg) joined by
+    //    springy couplings. The end car in front is the powered cab.
+    let nCars = width > 760 ? 3 : 2;
+    let carGap = 18;
+    let carW = min(110, floor((width - 240) / nCars) - carGap);
+    let trainLen = nCars * carW + (nCars - 1) * carGap;
+    trainCars = [];
+    for (let i = 0; i < nCars; i++) {
+        let x = width / 2 - trainLen / 2 + carW / 2 + i * (carW + carGap);
+        let car = new BarMagnet(x, rideY, carW, 56, 180);
+        car.strength = 220;
+        magnets.push(car);
+        trainCars.push(car);
+        if (i > 0) {
+            couplings.push({ a: trainCars[i - 1], b: car, rest: carW + carGap });
+        }
+    }
+
+    trainMagnet = trainCars.at(-1);
+    leadDir = 1;
+    activeMagnet = trainMagnet;
+    isEditingAngle = false;
+
+    physicsEnabled = true;
+    physBtn.label = "Physics: ON";
+
+    gravityEnabled = true;
+    gravBtn.label = "Gravity: ON";
+
+    railsEnabled = true;
+    railBtn.label = "Rails: ON";
+}
+
+function trainExists() {
+    return trainMagnet !== null && magnets.includes(trainMagnet) && !trainMagnet.pinned;
+}
+
+// You drive while any car of the train is selected and physics is running.
+function isDrivingTrain() {
+    return physicsEnabled && trainExists() && trainCars.includes(activeMagnet);
+}
+
+// Like a real push-pull train there's a cab at each end: the powered car is
+// whichever end car is leading in the direction of travel.
+function leadCar() {
+    let cars = trainCars.filter(c => magnets.includes(c));
+    if (cars.length === 0) { return null; }
+    let best = cars[0];
+    for (let i = 1; i < cars.length; i++) {
+        if ((cars[i].x - best.x) * leadDir > 0) { best = cars[i]; }
+    }
+    return best;
+}
+
+// Linear synchronous motor. Instead of shoving the train directly, the
+// guideway coils around the locomotive are energised in a travelling pattern:
+// a South coil just ahead attracts the loco's North pole forward and a North
+// coil just behind repels it forward. Braking reverses the pattern.
+function updateLinearMotor() {
+    let dir = 0;
+    braking = false;
+    if (isDrivingTrain() && !isEditingAngle) {
+        let thrust = 0;
+        if (keyIsDown(LEFT_ARROW) || keyIsDown(65))  { thrust -= 1; }   // A
+        if (keyIsDown(RIGHT_ARROW) || keyIsDown(68)) { thrust += 1; }   // D
+        let wantBrake = keyIsDown(DOWN_ARROW) || keyIsDown(83);         // S
+        let v = trainMagnet.vx;
+
+        if (wantBrake) {
+            braking = true;
+            if (abs(v) > 0.15) { dir = -Math.sign(v); leadDir = Math.sign(v); }
+        } else if (thrust !== 0) {
+            leadDir = thrust;
+            if (thrust * v < MAX_TRAIN_SPEED) { dir = thrust; }
+        }
+    }
+    motorState = dir;
+    let lead = leadCar();
+
+    // Eddy-current brakes: every car slows by the same amount each frame, so
+    // the train stops smoothly from any speed without the cars piling up.
+    if (braking) {
+        for (let c of trainCars) {
+            if (abs(c.vx) <= BRAKE_DECEL) { c.vx = 0; } else { c.vx -= Math.sign(c.vx) * BRAKE_DECEL; }
+        }
+    }
+
+    // The pattern is synchronised to the train: it's centred on where the
+    // locomotive will be a few frames from now, so the coils are already at
+    // full strength when it arrives, even at speed.
+    // Driving powers only the lead car; braking acts under every car, so the
+    // trailing cars don't pile into the front one at high speed.
+    let powered = braking ? trainCars.filter(c => magnets.includes(c)) : (lead ? [lead] : []);
+    let centres = powered.map(c => c.x + c.vx * 3);
+    for (let i = 0; i < magnets.length; i++) {
+        let m = magnets[i];
+        if (!m.isTrack) { continue; }
+        let target = 0;
+        if (dir !== 0) {
+            for (let cx of centres) {
+                let rel = m.x - cx;
+                if (abs(rel) <= COIL_REACH && abs(rel) > 4) {
+                    target = rel > 0 ? -dir : dir;
+                    break;
+                }
+            }
+        }
+        // Coils ramp up/down over a few frames rather than switching instantly.
+        m.coil = lerp(m.coil, target, 0.55);
+        if (abs(m.coil) < 0.01) { m.coil = 0; }
+    }
+}
+
+function infiniteActive() {
+    return infiniteTrack && trainExists();
+}
+
+// Keep the train centred on screen by moving the whole world the other way,
+// then wrap anything that has slid off one end of the loop round to the other.
+// The physics never notices: only relative positions matter to it.
+function followTrain() {
+    if (!infiniteActive()) { return; }
+    if (trainCars.includes(draggedMagnet)) { return; }   // don't fight a drag
+    let cars = trainCars.filter(c => magnets.includes(c));
+    let cx = 0;
+    for (let i = 0; i < cars.length; i++) { cx += cars[i].x; }
+    cx /= cars.length;
+    let dx = cx - width / 2;
+    if (abs(dx) < 0.0001) { return; }
+
+    scrollOffset += dx;
+    let lo = width / 2 - trackPeriod / 2;
+    let hi = width / 2 + trackPeriod / 2;
+    for (let i = 0; i < magnets.length; i++) {
+        let m = magnets[i];
+        m.x -= dx;
+        if (!cars.includes(m)) {
+            if (m.x < lo)  { m.x += trackPeriod; }
+            if (m.x >= hi) { m.x -= trackPeriod; }
+        }
+        m.updatePolePositions();
+    }
+}
+
+// Cheap parallax scenery behind the guideway so you can feel the speed.
+function hash01(i) {
+    let x = Math.sin(i * 127.1 + 311.7) * 43758.5453;
+    return x - Math.floor(x);
+}
+
+function drawScenery() {
+    if (!infiniteActive()) { return; }
+    drawSceneryAt(railBand().top, scrollOffset);
+}
+
+function drawSceneryAt(groundY, scroll) {
+
+    // Far hills (slow)
+    noStroke();
+    fill(212, 224, 238);
+    let farScroll = scroll * 0.12;
+    beginShape();
+    vertex(0, groundY);
+    for (let x = 0; x <= width + 20; x += 20) {
+        let wx = (x + farScroll) / 140;
+        let i = Math.floor(wx), f = wx - i;
+        let t = f * f * (3 - 2 * f);
+        let h = lerp(hash01(i + 900), hash01(i + 901), t);
+        vertex(x, groundY - 50 - h * 90);
+    }
+    vertex(width, groundY);
+    endShape(CLOSE);
+
+    // Near buildings (faster)
+    let nearScroll = scroll * 0.35;
+    let bw = 46;
+    let first = Math.floor(nearScroll / bw) - 1;
+    let last = Math.floor((nearScroll + width) / bw) + 1;
+    for (let i = first; i <= last; i++) {
+        if (hash01(i) < 0.25) { continue; }   // gaps between blocks
+        let h = 30 + hash01(i + 77) * 110;
+        let w = bw - 6 - hash01(i + 33) * 14;
+        let x = i * bw - nearScroll;
+        fill(196, 210, 228);
+        rect(x, groundY - h, w, h);
+        // a few lit windows
+        fill(232, 238, 246);
+        for (let wy = groundY - h + 8; wy < groundY - 10; wy += 14) {
+            if (hash01(i * 31 + wy) > 0.55) { rect(x + 6, wy, 5, 6); }
+            if (hash01(i * 17 + wy) > 0.55 && w > 22) { rect(x + w - 11, wy, 5, 6); }
+        }
+    }
+}
+
+// Boost: kick every free magnet in the direction it's already travelling
+// (rightward if it's standing still).
+function propelTrain() {
+    for (let i = 0; i < magnets.length; i++) {
+        let m = magnets[i];
+        if (m.pinned) { continue; }
+        let dir = abs(m.vx) < 0.3 ? 1 : Math.sign(m.vx);
+        m.vx = constrain(m.vx + 4.5 * dir, -MAX_TRAIN_SPEED * 1.5, MAX_TRAIN_SPEED * 1.5);
+    }
+}
+
+// Spring + damper forces from the couplings, along the track.
+function couplingForces() {
+    let f = new Map();
+    for (let i = 0; i < couplings.length; i++) {
+        let c = couplings[i];
+        if (!magnets.includes(c.a) || !magnets.includes(c.b)) { continue; }
+        let stretch = (c.b.x - c.a.x) - c.rest;
+        let force = COUPLING_K * stretch + COUPLING_DAMP * (c.b.vx - c.a.vx);
+        f.set(c.a, (f.get(c.a) || 0) + force);
+        f.set(c.b, (f.get(c.b) || 0) - force);
+    }
+    return f;
+}
+
+function drawCouplings() {
+    for (let i = 0; i < couplings.length; i++) {
+        let c = couplings[i];
+        if (!magnets.includes(c.a) || !magnets.includes(c.b)) { continue; }
+        let x1 = c.a.x + c.a.width / 2, x2 = c.b.x - c.b.width / 2;
+        let y1 = c.a.y, y2 = c.b.y;
+        let stretch = (c.b.x - c.a.x) - c.rest;
+        // Coupling turns orange when compressed, teal when stretched.
+        let t = constrain(abs(stretch) / 12, 0, 1);
+        let col = stretch < 0 ? color(230, 130, 40) : color(40, 160, 170);
+        stroke(lerpColor(color(70, 70, 80), col, t));
+        strokeWeight(4);
+        line(x1, y1, x2, y2);
+        noStroke();
+        fill(70, 70, 80);
+        ellipse(x1, y1, 7, 7);
+        ellipse(x2, y2, 7, 7);
+    }
+}
+
+// Energised guideway coils light up (red = acting as N, blue = acting as S):
+// a soft glow behind the magnet and a bright outline drawn on top of it.
+function drawCoilGlow(list = magnets) {
+    noStroke();
+    for (let i = 0; i < list.length; i++) {
+        let m = list[i];
+        if (!m.isTrack || abs(m.coil) < 0.03) { continue; }
+        let a = abs(m.coil);
+        let top = m.y - m.height / 2;
+        if (m.coil > 0) { fill(255, 60, 60, 70 * a); } else { fill(60, 130, 255, 70 * a); }
+        ellipse(m.x, top, m.width * 2.4, 56);
+    }
+}
+
+function drawCoilOutlines(list = magnets) {
+    noFill();
+    for (let i = 0; i < list.length; i++) {
+        let m = list[i];
+        if (!m.isTrack || abs(m.coil) < 0.03) { continue; }
+        let a = abs(m.coil);
+        if (m.coil > 0) { stroke(255, 80, 80, 255 * a); } else { stroke(80, 150, 255, 255 * a); }
+        strokeWeight(3);
+        rect(m.x - m.width / 2 - 3, m.y - m.height / 2 - 3, m.width + 6, m.height + 6, 4);
+    }
+}
+
+// Headlight on the leading cab's front end, so you can tell which car is powered.
+function drawLocoMarker() {
+    if (!trainExists()) { return; }
+    let m = leadCar();
+    let facing = leadDir;
+    let hx = m.x + facing * (m.width / 2 - 7);
+    noStroke();
+    fill(255, 230, 120, motorState !== 0 ? 120 : 60);
+    ellipse(hx + facing * 6, m.y - m.height / 4, 26, 18);
+    fill(255, 235, 150);
+    stroke(60, 60, 60);
+    strokeWeight(1);
+    ellipse(hx, m.y - m.height / 4, 8, 8);
+}
+
+function drawTrainHUD() {
+    if (!showUI || !physicsEnabled || !trainExists()) { return; }
+    let e = halfExtents(trainMagnet);
+    let gap = trackTopY - (trainMagnet.y + e.hy);
+    let speed = abs(trainMagnet.vx);
+
+    let status = motorState === 0 ? (braking ? "Motor: stopped" : "Motor: idle")
+               : braking ? "Motor: braking" : (motorState > 0 ? "Motor: driving →" : "Motor: driving ←");
+    let lines = [
+        "Speed  " + nf(speed * 60 / 100, 1, 1) + " m/s",
+        "Levitation gap  " + max(0, round(gap)) + " px   ·   g " + (gravityEnabled ? "9.81" : "off") + " m/s²",
+        "Distance  " + nf(abs(scrollOffset) / 100, 1, 0) + " m",
+        status,
+        isDrivingTrain() ? "← → drive · ↓ brake · Space boost" : "Click a train car to drive it"
+    ];
+    let w = 220, h = 101, x = 12, y = height - h - 12;
+    // Keep the HUD out of the way of the guideway when the window is short.
+    y = min(y, railBand().top - h - 10);
+
+    stroke(40, 40, 40);
+    strokeWeight(1.2);
+    fill(255, 255, 255, 225);
+    rect(x, y, w, h, 6);
+    noStroke();
+    textSize(11.5);
+    textAlign(LEFT, CENTER);
+    for (let i = 0; i < lines.length; i++) {
+        fill(i === 4 ? color(90, 90, 90) : (i === 3 && motorState !== 0 ? (braking ? color(200, 90, 20) : color(30, 130, 80)) : color(20, 20, 20)));
+        text(lines[i], x + 10, y + 13 + i * 19);
+    }
+
+    // Speed bar
+    let barW = map(min(speed, MAX_TRAIN_SPEED), 0, MAX_TRAIN_SPEED, 0, 70);
+    fill(220, 225, 235);
+    rect(x + w - 82, y + 8, 70, 10, 3);
+    fill(60, 170, 110);
+    rect(x + w - 82, y + 8, barW, 10, 3);
+}
+
+function applyTypedAngle() {
+    if (activeMagnet && typedAngleStr !== "" && typedAngleStr !== "-") {
+        let val = parseFloat(typedAngleStr);
+        if (!isNaN(val)) {
+            let normalized = ((val % 360) + 360) % 360;
+            activeMagnet.setAngle(normalized);
+            activeMagnet.vAngle = 0;
+        }
+    }
+    isEditingAngle = false;
+    typedAngleStr = "";
+}
+
+function windowResized() {
+    resizeCanvas(windowWidth, windowHeight);
+    layoutUI();
+    if (gameMode !== "sandbox") { return; }   // the level camera adapts on its own
+    // The maglev line is laid out for the window size, so lay it out again.
+    // Keep the train's motion, distance and selection across the rebuild
+    // (phones fire resize events just from the address bar showing/hiding).
+    if (trainExists() && width > 0 && height > 0) {
+        let saved = {
+            vx: trainCars.filter(c => magnets.includes(c)).map(c => c.vx),
+            scroll: scrollOffset,
+            lead: leadDir,
+            activeIdx: trainCars.indexOf(activeMagnet)
+        };
+        loadMaglevPreset();
+        for (let i = 0; i < trainCars.length; i++) {
+            trainCars[i].vx = saved.vx[min(i, saved.vx.length - 1)] || 0;
+        }
+        scrollOffset = saved.scroll;
+        leadDir = saved.lead;
+        if (saved.activeIdx >= 0) { activeMagnet = trainCars[min(saved.activeIdx, trainCars.length - 1)]; }
+        return;
+    }
+    for (let i = 0; i < magnets.length; i++) {
+        clampToBounds(magnets[i]);
+        magnets[i].updatePolePositions();
+    }
+}
+
+// Half-size of a magnet's axis-aligned bounding box at its current angle.
+function halfExtents(m) {
+    let c = abs(cos(m.angle));
+    let s = abs(sin(m.angle));
+    return {
+        hx: (m.width / 2) * c + (m.height / 2) * s,
+        hy: (m.width / 2) * s + (m.height / 2) * c
+    };
+}
+
+// Keep the whole magnet body on screen and below the toolbar, bouncing off the walls.
+function clampToBounds(m) {
+    let e = halfExtents(m);
+    let top = (showUI ? uiBottom : 0) + 8;
+    // On the endless guideway there are no side walls: the world wraps instead.
+    if (!infiniteActive()) {
+        if (m.x - e.hx < 0)      { m.x = e.hx;          if (m.vx < 0) { m.vx *= -0.5; } }
+        if (m.x + e.hx > width)  { m.x = width - e.hx;  if (m.vx > 0) { m.vx *= -0.5; } }
+    }
+    if (m.y - e.hy < top)        { m.y = top + e.hy;    if (m.vy < 0) { m.vy *= -0.4; } }
+    if (m.y + e.hy > height)     { m.y = height - e.hy; if (m.vy > 0) { m.vy *= -0.4; } }
+}
+
+// The guideway band the rails enclose, sitting just above the maglev track magnets.
+function railBand() {
+    let trackY = height - 85;
+    return { top: trackY - 175, bottom: trackY - 45 };
+}
+
+class BarMagnet {
+    constructor(x, y, w, h, angle) {
+        this.x = x;
+        this.y = y;
+        this.width = w;
+        this.height = h;
+        this.angle = ((angle % 360) + 360) % 360;
+        this.strength = 100;
+        this.pinned = false;
+        this.isTrack = false;   // part of the maglev guideway
+        this.coil = 0;          // propulsion coil energy, -1 (S) .. +1 (N)
+
+        this.vx = 0;
+        this.vy = 0;
+        this.vAngle = 0;
+
+        this.updatePolePositions();
+    }
+
+    draw(isSelected, showHandle, showSelection) {
+        let w = this.width / 2;
+        let h = this.height / 2;
+        push();
+        translate(this.x, this.y);
+        rotate(this.angle);
+
+        // Shadow
+        noStroke();
+        fill(0, 0, 0, 120);
+        rect(-w - 2, 2 - h, this.width, this.height);
+
+        // Rotation handle stem & knob
+        if (isSelected && showHandle && showSelection) {
+            stroke(60, 60, 60);
+            strokeWeight(2);
+            line(0, -h, 0, -h - 24);
+
+            fill(255, 215, 0);
+            stroke(40, 40, 40);
+            strokeWeight(1.5);
+            ellipse(0, -h - 24, 12, 12);
+        }
+
+        // Selection highlight
+        if (isSelected && showSelection) {
+            stroke(255, 215, 0);
+            strokeWeight(3);
+        } else {
+            noStroke();
+        }
+
+        // North & South poles
+        fill(200, 20, 20);
+        rect(-w, -h, this.width, h);
+        fill(20, 20, 200);
+        rect(-w, 0, this.width, h);
+
+        // Labels
+        noStroke();
+        textSize(min(22, this.height * 0.45));
+        textAlign(CENTER, CENTER);
+        fill(255, 255, 255);
+        text("N", 0, -this.height / 4);
+        text("S", 0, this.height / 4);
+
+        // Pin / Lock indicator badge
+        if (this.pinned && showSelection && (!this.isTrack || isSelected)) {
+            fill(30, 30, 30, 220);
+            stroke(255, 255, 255);
+            strokeWeight(1.5);
+            ellipse(0, 0, 16, 16);
+            fill(255, 215, 0);
+            noStroke();
+            ellipse(0, 0, 6, 6);
+        }
+
+        pop();
+    }
+
+    updatePolePositions() {
+        let s = (this.height / 2) * sin(this.angle);
+        let c = (this.height / 2) * cos(this.angle);
+        this.x1 = this.x + s;
+        this.y1 = this.y - c;
+        this.x2 = this.x - s;
+        this.y2 = this.y + c;
+    }
+
+    rotateBy(angle) {
+        this.angle = (((this.angle + angle) % 360) + 360) % 360;
+        this.updatePolePositions();
+    }
+
+    setAngle(newAngle) {
+        this.angle = ((newAngle % 360) + 360) % 360;
+        this.updatePolePositions();
+    }
+
+    flipPolarity() {
+        this.rotateBy(180);
+    }
+
+    togglePin() {
+        this.pinned = !this.pinned;
+        this.vx = 0;
+        this.vy = 0;
+        this.vAngle = 0;
+    }
+
+    changeStrength(delta) {
+        this.strength = constrain(this.strength + delta, 20, 400);
+    }
+
+    getHandlePos() {
+        let distFromCenter = this.height / 2 + 24;
+        return {
+            x: this.x + distFromCenter * sin(this.angle),
+            y: this.y - distFromCenter * cos(this.angle)
+        };
+    }
+
+    isMouseOverHandle(mx, my) {
+        let pos = this.getHandlePos();
+        return dist(mx, my, pos.x, pos.y) <= 12;
+    }
+
+    getCorners() {
+        let w = this.width / 2;
+        let h = this.height / 2;
+        let c = cos(this.angle);
+        let s = sin(this.angle);
+        return [
+            { x: this.x + (-w * c - -h * s), y: this.y + (-w * s + -h * c) },
+            { x: this.x + ( w * c - -h * s), y: this.y + ( w * s + -h * c) },
+            { x: this.x + ( w * c -  h * s), y: this.y + ( w * s +  h * c) },
+            { x: this.x + (-w * c -  h * s), y: this.y + (-w * s +  h * c) }
+        ];
+    }
+
+    isMouseOver(mx, my) {
+        let dx = mx - this.x;
+        let dy = my - this.y;
+        let localX = dx * cos(-this.angle) - dy * sin(-this.angle);
+        let localY = dx * sin(-this.angle) + dy * cos(-this.angle);
+        return abs(localX) <= this.width / 2 && abs(localY) <= this.height / 2;
+    }
+}
+
+function drawGuidewayRails() {
+    if (!railsEnabled) { return; }
+    let band = railBand();
+    noStroke();
+    fill(80, 95, 115, 18);
+    rect(0, band.top, width, band.bottom - band.top);
+
+    stroke(80, 95, 115, 160);
+    strokeWeight(3);
+    line(0, band.top, width, band.top);
+    line(0, band.bottom, width, band.bottom);
+
+    stroke(80, 95, 115, 70);
+    strokeWeight(1.5);
+    let shift = infiniteActive() ? ((scrollOffset % 80) + 80) % 80 : 0;
+    for (let x = 40 - shift; x <= width + 80; x += 80) {
+        line(x, band.top, x, band.bottom);
+    }
+}
+
+function resolveRectCollisions(magnets, draggedMagnet) {
+    for (let pass = 0; pass < 2; pass++) {
+        for (let i = 0; i < magnets.length; i++) {
+            for (let j = i + 1; j < magnets.length; j++) {
+                let mA = magnets[i];
+                let mB = magnets[j];
+
+                let fixedA = mA.pinned || mA === draggedMagnet;
+                let fixedB = mB.pinned || mB === draggedMagnet;
+                if (fixedA && fixedB) { continue; }
+
+                let cornersA = mA.getCorners();
+                let cornersB = mB.getCorners();
+
+                let axes = [
+                    { x: cos(mA.angle),  y: sin(mA.angle) },
+                    { x: -sin(mA.angle), y: cos(mA.angle) },
+                    { x: cos(mB.angle),  y: sin(mB.angle) },
+                    { x: -sin(mB.angle), y: cos(mB.angle) }
+                ];
+
+                let minOverlap = 999999;
+                let bestAxis = null;
+                let separated = false;
+
+                for (let k = 0; k < 4; k++) {
+                    let axis = axes[k];
+
+                    let minA = 999999, maxA = -999999;
+                    for (let c = 0; c < 4; c++) {
+                        let projA = cornersA[c].x * axis.x + cornersA[c].y * axis.y;
+                        if (projA < minA) { minA = projA; }
+                        if (projA > maxA) { maxA = projA; }
+                    }
+
+                    let minB = 999999, maxB = -999999;
+                    for (let c = 0; c < 4; c++) {
+                        let projB = cornersB[c].x * axis.x + cornersB[c].y * axis.y;
+                        if (projB < minB) { minB = projB; }
+                        if (projB > maxB) { maxB = projB; }
+                    }
+
+                    let overlap = min(maxA, maxB) - max(minA, minB);
+                    if (overlap <= 0) {
+                        separated = true;
+                        break;
+                    }
+                    if (overlap < minOverlap) {
+                        minOverlap = overlap;
+                        bestAxis = axis;
+                    }
+                }
+
+                if (!separated && bestAxis !== null) {
+                    let dirX = mA.x - mB.x;
+                    let dirY = mA.y - mB.y;
+                    if (dirX * bestAxis.x + dirY * bestAxis.y < 0) {
+                        bestAxis = { x: -bestAxis.x, y: -bestAxis.y };
+                    }
+
+                    let pushX = bestAxis.x * minOverlap;
+                    let pushY = bestAxis.y * minOverlap;
+
+                    if (!fixedA && !fixedB) {
+                        mA.x += pushX * 0.5;
+                        mA.y += pushY * 0.5;
+                        mB.x -= pushX * 0.5;
+                        mB.y -= pushY * 0.5;
+                    } else if (!fixedA) {
+                        mA.x += pushX;
+                        mA.y += pushY;
+                    } else if (!fixedB) {
+                        mB.x -= pushX;
+                        mB.y -= pushY;
+                    }
+
+                    if (!fixedA) {
+                        let vnA = mA.vx * bestAxis.x + mA.vy * bestAxis.y;
+                        if (vnA < 0) {
+                            mA.vx -= vnA * bestAxis.x;
+                            mA.vy -= vnA * bestAxis.y;
+                        }
+                        mA.vAngle *= 0.7;
+                        mA.updatePolePositions();
+                    }
+                    if (!fixedB) {
+                        let vnB = mB.vx * bestAxis.x + mB.vy * bestAxis.y;
+                        if (vnB > 0) {
+                            mB.vx -= vnB * bestAxis.x;
+                            mB.vy -= vnB * bestAxis.y;
+                        }
+                        mB.vAngle *= 0.7;
+                        mB.updatePolePositions();
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Field direction at (px, py) as a plain vector: each north pole pushes
+// outward and each south pole pulls inward, falling off with 1/d^2.
+// (Same field as before, without the atan2/sin/cos round-trip.)
+function fieldAt(px, py, magnets) {
+    let bx = 0;
+    let by = 0;
+    // With many magnets, ignore ones far away: their pull here is negligible.
+    let cull = magnets.length > 12;
+    for (let i = 0; i < magnets.length; i++) {
+        let m = magnets[i];
+        if (cull && (Math.abs(px - m.x) > 650 || Math.abs(py - m.y) > 650)) { continue; }
+        let dx = px - m.x1;
+        let dy = py - m.y1;
+        let d2 = max(dx * dx + dy * dy, 10);
+        let k = m.strength / (d2 * Math.sqrt(d2));
+        bx += dx * k;
+        by += dy * k;
+
+        dx = px - m.x2;
+        dy = py - m.y2;
+        d2 = max(dx * dx + dy * dy, 10);
+        k = m.strength / (d2 * Math.sqrt(d2));
+        bx -= dx * k;
+        by -= dy * k;
+    }
+    return { x: bx, y: by };
+}
+
+// Trace one field line; returns a flat [x0, y0, x1, y1, ...] array, or null to skip it.
+function traceSingleLine(startX, startY, dir, magnets, bounds) {
+    let bl = bounds ? bounds.l : -20, br = bounds ? bounds.r : width + 20;
+    let bt = bounds ? bounds.t : -20, bb = bounds ? bounds.b : height + 20;
+    // Lines run until they reach a pole or leave the view (the iteration cap is only
+    // a safety net). Steps shrink near poles, where the field bends quickly, and grow
+    // in the far field, and each step uses a midpoint estimate so curves stay smooth.
+    let maxIters = 700;
+    let px = startX;
+    let py = startY;
+    let pts = [px, py];
+
+    for (let iter = 0; iter < maxIters; iter++) {
+        // Distance to the nearest pole (sets the step) and whether we've reached the
+        // pole this line is heading for.
+        let nearD2 = Infinity;
+        let hit = null;
+        let cull = magnets.length > 12;
+        for (let s = 0; s < magnets.length; s++) {
+            let m = magnets[s];
+            if (cull && (Math.abs(px - m.x) > 650 || Math.abs(py - m.y) > 650)) { continue; }
+            let d1 = (px - m.x1) * (px - m.x1) + (py - m.y1) * (py - m.y1);
+            let d2 = (px - m.x2) * (px - m.x2) + (py - m.y2) * (py - m.y2);
+            if (d1 < nearD2) { nearD2 = d1; }
+            if (d2 < nearD2) { nearD2 = d2; }
+            if (iter > 0) {
+                if (dir === 1 && d2 < 196) { hit = { x: m.x2, y: m.y2 }; break; }
+                if (dir === -1 && d1 < 196) { hit = { x: m.x1, y: m.y1 }; break; }
+            }
+        }
+        if (hit) {
+            pts.push(hit.x, hit.y);
+            break;
+        }
+
+        let step = constrain(Math.sqrt(nearD2) * 0.3, 3, 12);
+        let b1 = fieldAt(px, py, magnets);
+        let len1 = Math.sqrt(b1.x * b1.x + b1.y * b1.y);
+        if (len1 === 0) { break; }
+        let b2 = fieldAt(px + dir * 0.5 * step * b1.x / len1, py + dir * 0.5 * step * b1.y / len1, magnets);
+        let len2 = Math.sqrt(b2.x * b2.x + b2.y * b2.y);
+        if (len2 === 0) { break; }
+        px += dir * step * b2.x / len2;
+        py += dir * step * b2.y / len2;
+        pts.push(px, py);
+
+        if (px < bl || px > br || py < bt || py > bb) { break; }
+    }
+    return pts;
+}
+
+// Signature of everything the field depends on. Rounded so tiny settling
+// jitter doesn't force a full re-trace every frame.
+function fieldSignature(magnets) {
+    let parts = [width, height, fieldMode];
+    for (let i = 0; i < magnets.length; i++) {
+        let m = magnets[i];
+        parts.push(round(m.x * 2), round(m.y * 2), round(m.angle * 4), m.strength);
+    }
+    return parts.join(",");
+}
+
+// Seed angles for the lines leaving one pole. They're measured from the magnet's own
+// axis (pointing away from the body) and spread evenly, offset by half a step, so the
+// set is a mirror image across the axis. N poles and S poles use the same pattern, so a
+// lone magnet's picture is symmetric left-right and end-to-end.
+function poleSeedAngles(mag, northPole, n) {
+    let axis = atan2(mag.y1 - mag.y2, mag.x1 - mag.x2) + (northPole ? 0 : 180);
+    let angles = [];
+    for (let k = 0; k < n; k++) { angles.push(axis + (k + 0.5) * 360 / n); }
+    return angles;
+}
+
+function rebuildFieldLines(magnets) {
+    fieldCache = [];
+    // Reduce per-magnet line count automatically when many magnets are on screen
+    // Guideway magnets still shape the field, but only spawn their own lines when asked.
+    let spawners = magnets.filter(m => fieldMode === 1 || !m.isTrack);
+    let n = spawners.length;
+    // Lots of magnets in the field (like the guideway) make every line expensive to
+    // trace, so use fewer lines per pole there.
+    let crowded = magnets.length > 12;
+    let maxLines = n > 12 ? 6 : crowded ? 8 : n > 6 ? 10 : 18;
+    let minLines = n > 12 ? 4 : crowded ? 6 : n > 6 ? 6 : 8;
+
+    for (let m = 0; m < spawners.length; m++) {
+        let mag = spawners[m];
+        // Both poles start the same number of lines, an even number so each has a mirror partner.
+        let linesPerPole = 2 * round(map(mag.strength, 20, 400, minLines, maxLines) / 2);
+        let nAngles = poleSeedAngles(mag, true, linesPerPole);
+        let sAngles = poleSeedAngles(mag, false, linesPerPole);
+        for (let k = 0; k < linesPerPole; k++) {
+            let nl = traceSingleLine(mag.x1 + 10 * cos(nAngles[k]), mag.y1 + 10 * sin(nAngles[k]), 1, magnets);
+            if (nl) { fieldCache.push(nl); }
+            let sl = traceSingleLine(mag.x2 + 10 * cos(sAngles[k]), mag.y2 + 10 * sin(sAngles[k]), -1, magnets);
+            if (sl) { fieldCache.push(sl); }
+        }
+    }
+}
+
+function drawFieldLines(magnets) {
+    if (magnets.length === 0 || fieldMode === 2) { return; }
+
+    let key = fieldSignature(magnets);
+    if (key !== fieldKey) {
+        rebuildFieldLines(magnets);
+        fieldKey = key;
+    }
+
+    noFill();
+    stroke(90, 120, 160, 130);
+    strokeWeight(1.5);
+    for (let i = 0; i < fieldCache.length; i++) {
+        let pts = fieldCache[i];
+        beginShape();
+        for (let j = 0; j < pts.length; j += 2) {
+            vertex(pts[j], pts[j + 1]);
+        }
+        endShape();
+    }
+}
+
+function updatePhysics(magnets, draggedMagnet) {
+    let forceScale = 0.08;
+    let torqueScale = 0.04;
+    let coupleF = couplingForces();
+
+    for (let i = 0; i < magnets.length; i++) {
+        let mA = magnets[i];
+        if (mA.pinned || mA === draggedMagnet) {
+            mA.vx = 0;
+            mA.vy = 0;
+            mA.vAngle = 0;
+            continue;
+        }
+
+        let fxTotal = coupleF.get(mA) || 0;
+        let fyTotal = gravityEnabled ? G_PX : 0;
+        let torqueTotal = 0;
+
+        let polesA = [
+            { x: mA.x1, y: mA.y1, sign: 1 },
+            { x: mA.x2, y: mA.y2, sign: -1 }
+        ];
+
+        for (let j = 0; j < magnets.length; j++) {
+            if (i === j) { continue; }
+            let mB = magnets[j];
+            let polesB = [
+                { x: mB.x1, y: mB.y1, sign: 1 },
+                { x: mB.x2, y: mB.y2, sign: -1 }
+            ];
+
+            for (let a = 0; a < 2; a++) {
+                for (let b = 0; b < 2; b++) {
+                    let dx = polesA[a].x - polesB[b].x;
+                    let dy = polesA[a].y - polesB[b].y;
+                    let dSq = max(dx * dx + dy * dy, 600);
+                    let d = sqrt(dSq);
+                    let polarity = polesA[a].sign * polesB[b].sign;
+                    let magForce = (polarity * mA.strength * mB.strength * forceScale) / dSq;
+                    let fx = magForce * (dx / d);
+                    let fy = magForce * (dy / d);
+
+                    fxTotal += fx;
+                    fyTotal += fy;
+
+                    let rx = polesA[a].x - mA.x;
+                    let ry = polesA[a].y - mA.y;
+                    torqueTotal += (rx * fy - ry * fx) * torqueScale;
+                }
+            }
+
+            // An energised guideway coil acts as an extra pole on the coil's top face.
+            // While braking the coils only glow; the brakes themselves act in updateLinearMotor.
+            if (mB.isTrack && mB.coil !== 0 && !braking) {
+                let coilStrength = COIL_STRENGTH * abs(mB.coil);
+                let coilSign = Math.sign(mB.coil);
+                for (let a = 0; a < 2; a++) {
+                    let dx = polesA[a].x - mB.x1;
+                    let dy = polesA[a].y - mB.y1;
+                    let dSq = max(dx * dx + dy * dy, 600);
+                    let d = sqrt(dSq);
+                    let magForce = (polesA[a].sign * coilSign * mA.strength * coilStrength * forceScale) / dSq;
+                    fxTotal += magForce * (dx / d);
+                    fyTotal += magForce * (dy / d);
+                }
+            }
+        }
+
+        // A magnet whose centre sits inside the guideway is "on the rails":
+        // it can't rotate and its body is kept between the two rail lines.
+        let band = railsEnabled ? railBand() : null;
+        let onRail = band !== null && mA.y > band.top && mA.y < band.bottom;
+
+        if (railsEnabled) {
+            torqueTotal = 0;
+            mA.vAngle = 0;
+        }
+
+        // Levitating on the rails there's almost no friction, so it glides.
+        mA.vx = (mA.vx + fxTotal) * (onRail ? 0.995 : 0.96);
+        if (infiniteActive()) {
+            // Maglev line: no terminal-velocity honey. Free fall is nearly drag-free; only
+            // near the guideway do eddy currents damp vertical motion, fading in as it nears.
+            let gapBelow = trackTopY - (mA.y + halfExtents(mA).hy);
+            let near = constrain(map(gapBelow, 150, 90, 0, 1), 0, 1);
+            mA.vy = (mA.vy + fyTotal) * lerp(AIR_DAMP, ZONE_DAMP, near);
+        } else {
+            mA.vy = (mA.vy + fyTotal) * 0.86;
+        }
+        mA.vAngle = (mA.vAngle + torqueTotal) * 0.82;
+
+        mA.x += mA.vx;
+        mA.y += mA.vy;
+        mA.angle = (((mA.angle + mA.vAngle) % 360) + 360) % 360;
+
+        if (onRail) {
+            let hy = halfExtents(mA).hy;
+            if (mA.y - hy < band.top)    { mA.y = band.top + hy;    if (mA.vy < 0) { mA.vy *= -0.3; } }
+            if (mA.y + hy > band.bottom) { mA.y = band.bottom - hy; if (mA.vy > 0) { mA.vy *= -0.3; } }
+        }
+
+        clampToBounds(mA);
+        mA.updatePolePositions();
+    }
+
+    resolveRectCollisions(magnets, draggedMagnet);
+
+    // Collisions can shove magnets through the walls; put them back.
+    for (let i = 0; i < magnets.length; i++) {
+        let m = magnets[i];
+        if (m.pinned || m === draggedMagnet) { continue; }
+        clampToBounds(m);
+        m.updatePolePositions();
+    }
+}
+
+function isOverBtn(btn) {
+    return mouseX >= btn.x && mouseX <= btn.x + btn.w &&
+           mouseY >= btn.y && mouseY <= btn.y + btn.h;
+}
+
+function drawButton(btn, bgColor) {
+    stroke(40, 40, 40);
+    strokeWeight(1.2);
+    fill(bgColor);
+    rect(btn.x, btn.y, btn.w, btn.h, 5);
+    fill(20, 20, 20);
+    textSize(11.5);
+    textAlign(CENTER, CENTER);
+    text(btn.label, btn.x + btn.w / 2, btn.y + btn.h / 2);
+}
+
+function togglePhysics() {
+    physicsEnabled = !physicsEnabled;
+    rotatingMagnet = null;
+    physBtn.label = physicsEnabled ? "Physics: ON" : "Physics: OFF";
+    for (let i = 0; i < magnets.length; i++) {
+        magnets[i].vx = 0;
+        magnets[i].vy = 0;
+        magnets[i].vAngle = 0;
+    }
+}
+
+function toggleGravity() {
+    gravityEnabled = !gravityEnabled;
+    gravBtn.label = gravityEnabled ? "Gravity: ON" : "Gravity: OFF";
+}
+
+function toggleRails() {
+    railsEnabled = !railsEnabled;
+    railBtn.label = railsEnabled ? "Rails: ON" : "Rails: OFF";
+}
+
+function toggleUI() {
+    showUI = !showUI;
+    uiBtn.label = showUI ? "Hide UI (H)" : "Show UI (H)";
+    if (!showUI && isEditingAngle) {
+        applyTypedAngle();
+    }
+}
+
+function deleteSelectedMagnet() {
+    if (!activeMagnet || magnets.length === 0) { return; }
+    let idx = magnets.indexOf(activeMagnet);
+    if (idx !== -1) {
+        magnets.splice(idx, 1);
+        activeMagnet = magnets.length > 0 ? magnets.at(-1) : null;
+    }
+}
+
+function draw() {
+    if (!sceneReady) {
+        if (width === 0 || height === 0) { return; }
+        layoutUI();
+        initScene();
+    }
+    if (gameMode !== "sandbox") {
+        drawLevelMode();
+        return;
+    }
+    background(230, 240, 250);
+    drawScenery();
+    drawGuidewayRails();
+
+    if (physicsEnabled) {
+        updateLinearMotor();
+        updatePhysics(magnets, draggedMagnet);
+        followTrain();
+    }
+
+    drawCoilGlow();
+    drawFieldLines(magnets);
+    drawCouplings();
+
+    for (let i = 0; i < magnets.length; i++) {
+        magnets[i].draw(magnets[i] === activeMagnet, !physicsEnabled, showUI);
+    }
+
+    drawCoilOutlines();
+    drawLocoMarker();
+    drawTrainHUD();
+    drawButton(uiBtn, color(255, 255, 255, 220));
+
+    if (!showUI) { return; }
+
+    drawButton(addBtn,    color(255, 255, 255));
+    drawButton(delBtn,    color(255, 225, 225));
+    drawButton(flipBtn,   color(225, 240, 255));
+    drawButton(physBtn,   physicsEnabled ? color(190, 250, 200) : color(240, 240, 240));
+    drawButton(gravBtn,   gravityEnabled ? color(255, 225, 180) : color(240, 240, 240));
+    drawButton(railBtn,   railsEnabled   ? color(210, 230, 255) : color(240, 240, 240));
+    drawButton(presetBtn, color(235, 215, 255));
+    drawButton(pulseBtn,  color(255, 240, 175));
+    drawButton(levelsBtn, color(255, 205, 120));
+
+    drawButton(strDownBtn, color(245, 245, 245));
+    drawButton(strUpBtn,   color(245, 245, 245));
+
+    stroke(40, 40, 40);
+    strokeWeight(1.2);
+    fill(255, 255, 255, 220);
+    rect(strLabel.x, strLabel.y, strLabel.w, strLabel.h, 5);
+    fill(20, 20, 20);
+    textSize(11.5);
+    textAlign(CENTER, CENTER);
+    let strText = activeMagnet ? "Strength: " + activeMagnet.strength : "No Selection";
+    text(strText, strLabel.x + strLabel.w / 2, strLabel.y + strLabel.h / 2);
+
+    trackBtn.label = FIELD_LABELS[fieldMode];
+    drawButton(trackBtn, fieldMode === 2 ? color(245, 245, 245) : fieldMode === 1 ? color(190, 215, 255) : color(220, 235, 255));
+
+    let isPinned = activeMagnet && activeMagnet.pinned;
+    pinBtn.label = isPinned ? "Pinned (L)" : "Pin (L)";
+    drawButton(pinBtn, isPinned ? color(255, 235, 160) : color(245, 245, 245));
+
+    stroke(isEditingAngle ? color(30, 120, 255) : color(40, 40, 40));
+    strokeWeight(isEditingAngle ? 2 : 1.2);
+    fill(isEditingAngle ? color(255, 255, 230) : color(255, 255, 255, 230));
+    rect(angleBox.x, angleBox.y, angleBox.w, angleBox.h, 5);
+    noStroke();
+    fill(20, 20, 20);
+    textAlign(CENTER, CENTER);
+    let angleLabel = "Angle: ";
+    if (!activeMagnet) {
+        angleLabel += "-";
+    } else if (isEditingAngle) {
+        angleLabel += typedAngleStr + "|";
+    } else {
+        angleLabel += round(activeMagnet.angle) + "°";
+    }
+    text(angleLabel, angleBox.x + angleBox.w / 2, angleBox.y + angleBox.h / 2);
+}
+
+function mousePressed() {
+    if (gameMode !== "sandbox") {
+        levelMousePressed();
+        return;
+    }
+    if (isEditingAngle && !isOverBtn(angleBox)) {
+        applyTypedAngle();
+    }
+
+    if (isOverBtn(uiBtn)) {
+        toggleUI();
+        return;
+    }
+
+    if (showUI) {
+        if (isOverBtn(angleBox) && activeMagnet) {
+            isEditingAngle = true;
+            typedAngleStr = "";
+            return;
+        }
+        if (isOverBtn(addBtn)) {
+            let offset = (magnets.length % 5) * 15;
+            let newMag = new BarMagnet(width / 2 + offset, height / 2 + offset, 40, 100, 270);
+            magnets.push(newMag);
+            activeMagnet = newMag;
+            return;
+        }
+        if (isOverBtn(delBtn)) {
+            deleteSelectedMagnet();
+            return;
+        }
+        if (isOverBtn(flipBtn)) {
+            if (activeMagnet) {
+                activeMagnet.flipPolarity();
+            }
+            return;
+        }
+        if (isOverBtn(physBtn)) {
+            togglePhysics();
+            return;
+        }
+        if (isOverBtn(gravBtn)) {
+            toggleGravity();
+            return;
+        }
+        if (isOverBtn(railBtn)) {
+            toggleRails();
+            return;
+        }
+        if (isOverBtn(presetBtn)) {
+            loadMaglevPreset();
+            return;
+        }
+        if (isOverBtn(pulseBtn)) {
+            propelTrain();
+            return;
+        }
+        if (isOverBtn(levelsBtn)) {
+            openLevelMenu();
+            return;
+        }
+        if (isOverBtn(strDownBtn)) {
+            if (activeMagnet) {
+                activeMagnet.changeStrength(-20);
+            }
+            return;
+        }
+        if (isOverBtn(strUpBtn)) {
+            if (activeMagnet) {
+                activeMagnet.changeStrength(20);
+            }
+            return;
+        }
+        if (isOverBtn(trackBtn)) {
+            cycleFieldMode();
+            return;
+        }
+        if (isOverBtn(pinBtn)) {
+            if (activeMagnet) {
+                activeMagnet.togglePin();
+            }
+            return;
+        }
+    }
+
+    if (!physicsEnabled && showUI && activeMagnet && typeof activeMagnet.isMouseOverHandle === 'function' && activeMagnet.isMouseOverHandle(mouseX, mouseY)) {
+        rotatingMagnet = activeMagnet;
+        return;
+    }
+
+    for (let i = magnets.length - 1; i >= 0; i--) {
+        if (magnets[i].isMouseOver(mouseX, mouseY)) {
+            draggedMagnet = magnets[i];
+            activeMagnet = magnets[i];
+            dragOffsetX = mouseX - magnets[i].x;
+            dragOffsetY = mouseY - magnets[i].y;
+            return;
+        }
+    }
+}
+
+function mouseDragged() {
+    if (gameMode !== "sandbox") { return; }
+    if (rotatingMagnet !== null) {
+        let newAngle = atan2(mouseY - rotatingMagnet.y, mouseX - rotatingMagnet.x) + 90;
+        rotatingMagnet.setAngle(newAngle);
+        return;
+    }
+    if (draggedMagnet !== null) {
+        draggedMagnet.x = mouseX - dragOffsetX;
+        draggedMagnet.y = mouseY - dragOffsetY;
+        clampToBounds(draggedMagnet);
+        draggedMagnet.updatePolePositions();
+        if (physicsEnabled) {
+            resolveRectCollisions(magnets, draggedMagnet);
+        }
+    }
+}
+
+function mouseReleased() {
+    draggedMagnet = null;
+    rotatingMagnet = null;
+}
+
+function keyPressed() {
+    if (gameMode !== "sandbox") {
+        return levelKeyPressed();
+    }
+    if (isEditingAngle) {
+        if (keyCode === ENTER || keyCode === RETURN) {
+            applyTypedAngle();
+        } else if (keyCode === ESCAPE) {
+            isEditingAngle = false;
+            typedAngleStr = "";
+        } else if (keyCode === BACKSPACE) {
+            typedAngleStr = typedAngleStr.slice(0, -1);
+        } else if ((key >= '0' && key <= '9') || (key === '-' && typedAngleStr.length === 0)) {
+            if (typedAngleStr.length < 5) {
+                typedAngleStr += key;
+            }
+        }
+        return false;
+    }
+
+    if (key === ' ') {
+        propelTrain();
+        return false;
+    }
+    if (key === 'h' || key === 'H') {
+        toggleUI();
+        return;
+    }
+    if (key === 'p' || key === 'P') {
+        togglePhysics();
+        return;
+    }
+    if (key === 't' || key === 'T') {
+        cycleFieldMode();
+        return;
+    }
+    if (key === 'g' || key === 'G') {
+        toggleGravity();
+        return;
+    }
+
+    if (!activeMagnet) { return; }
+
+    // While driving the train, ←/→/↓ drive and brake it (handled every frame in draw) instead of rotating.
+    if ((keyCode === LEFT_ARROW || keyCode === RIGHT_ARROW || keyCode === DOWN_ARROW) && isDrivingTrain()) {
+        return false;
+    }
+
+    if (keyCode === LEFT_ARROW) {
+        activeMagnet.rotateBy(-5);
+    } else if (keyCode === RIGHT_ARROW) {
+        activeMagnet.rotateBy(5);
+    } else if (keyCode === UP_ARROW) {
+        activeMagnet.changeStrength(20);
+    } else if (keyCode === DOWN_ARROW) {
+        activeMagnet.changeStrength(-20);
+    } else if (key === 'f' || key === 'F') {
+        activeMagnet.flipPolarity();
+    } else if (key === 'l' || key === 'L') {
+        activeMagnet.togglePin();
+    } else if (keyCode === BACKSPACE || keyCode === DELETE) {
+        deleteSelectedMagnet();
+    }
+}
+
+// =====================================================================
+// Maglev Parkour: a level mode. The car is a real levitating magnet riding
+// on guideway magnets, driven by the same linear motor, in a scrolling
+// world with gaps, steps, walls and magnetic hazards.
+// World units: y = 0 is the top of the ground-level guideway, up is negative.
+// =====================================================================
+let gameMode = "sandbox";   // "sandbox" | "menu" | "level"
+let LV = null;              // the level being played
+let uiRects = [];           // clickable areas drawn this frame in level mode
+let bestTimes = loadBestTimes();
+let camX = 0, camY = 0;
+let isTouchDevice = (typeof window !== "undefined") && (("ontouchstart" in window) || navigator.maxTouchPoints > 0);
+
+const LV_G_ZONE = 0.22;     // gravity while riding the guideway field (what the levitation is tuned for)
+let LV_G_AIR = 0.75;       // gravity in the air, so jumps arc instead of floating
+let LV_JUMP_V = 13;
+let LV_SPRING_V = 19;
+const LV_MAX = 11;          // motor top speed in levels
+const LV_BOOST_MAX = 17;    // top speed on a booster strip
+const LV_AIR_CTRL = 0.12;
+let LV_COIL = 60;           // one car is much lighter than the sandbox train, so the coils are gentler
+const LV_MAG_W = 36, LV_MAG_H = 70, LV_SPACING = 52;
+const CAR_W = 92, CAR_H = 56;
+const DEATH_Y = 420;
+
+function loadBestTimes() {
+    try { return JSON.parse(localStorage.getItem("maglevParkourBest") || "{}"); } catch (e) { return {}; }
+}
+// A record only counts for the version (rev) of the level it was set on. When a level's
+// layout changes, bump its rev so old times can't make the new version unbeatable.
+function getBest(i) {
+    let e = bestTimes[i];
+    return (e && typeof e === "object" && e.rev === LEVELS[i].rev) ? e.t : undefined;
+}
+function setBest(i, t) { bestTimes[i] = { t, rev: LEVELS[i].rev }; saveBestTimes(); }
+function saveBestTimes() {
+    try { localStorage.setItem("maglevParkourBest", JSON.stringify(bestTimes)); } catch (e) { }
+}
+
+// ---------- Leaderboard ----------
+// Shared top times per level, kept by a small Cloudflare Worker (see leaderboard-worker.js).
+// Times are keyed by level number and revision, so a changed level starts a fresh board.
+// Players are identified by a random id kept in this browser, plus a name they choose.
+// With no network (or on a host that blocks outside requests) the game works as before
+// and the board says it's unavailable.
+const LB_API = "https://maglev-leaderboard.vivianwen208.workers.dev";
+const LB_SITE = "";   // address of the page that can reach the leaderboard (shown if this host can't)
+const LB = { status: "connecting", name: "", pid: "", boards: {}, synced: {}, started: false, level: 0,
+             input: null, inputShown: false, lastFetch: 0, queue: Promise.resolve() };
+try { LB.name = lbCleanName(localStorage.getItem("maglevName") || ""); } catch (e) { }
+try { LB.synced = JSON.parse(localStorage.getItem("maglevSynced") || "{}"); } catch (e) { LB.synced = {}; }
+try {
+    LB.pid = localStorage.getItem("maglevPid") || "";
+    if (!LB.pid) {
+        LB.pid = (window.crypto && crypto.randomUUID) ? crypto.randomUUID() : ("p" + Math.random().toString(36).slice(2) + Date.now().toString(36));
+        localStorage.setItem("maglevPid", LB.pid);
+    }
+} catch (e) { if (!LB.pid) { LB.pid = "p" + Math.random().toString(36).slice(2) + Date.now().toString(36); } }
+
+function lbKey(i) { return (i + 1) + "_r" + LEVELS[i].rev; }
+function lbCleanName(s) { return String(s || "").replace(/[^A-Za-z0-9 _.\-]/g, "").trim().slice(0, 14); }
+function lbName() { return LB.name || ("Player " + LB.pid.slice(0, 3)); }
+function lbSaveSynced() { try { localStorage.setItem("maglevSynced", JSON.stringify(LB.synced)); } catch (e) { } }
+
+async function lbFetchBoard(i) {
+    const key = lbKey(i);
+    try {
+        const r = await fetch(LB_API + "/board?level=" + encodeURIComponent(key) + "&pid=" + encodeURIComponent(LB.pid));
+        if (!r.ok) { throw new Error("http " + r.status); }
+        const data = await r.json();
+        LB.boards[key] = { rows: (data.rows || []).map(x => ({ name: lbCleanName(x.name) || "Player", t: x.t, me: !!x.me })),
+                           n: data.n || 0, myRank: data.myRank || null, myT: data.myT || null };
+        LB.status = "ready";
+    } catch (e) {
+        if (!LB.boards[key]) { LB.status = "offline"; }
+    }
+    LB.lastFetch = millis();
+}
+
+// Post any local time that the board hasn't seen yet (also done once for old records).
+function lbSyncAll(force) {
+    LB.queue = LB.queue.then(async () => {
+        for (let i = 0; i < LEVELS.length; i++) {
+            const t = getBest(i), key = lbKey(i);
+            if (t === undefined) { continue; }
+            if (!force && typeof LB.synced[key] === "number" && LB.synced[key] <= t) { continue; }
+            try {
+                const r = await fetch(LB_API + "/score", { method: "POST", headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ level: key, name: lbName(), time: t, pid: LB.pid }) });
+                if (r.ok) { LB.synced[key] = t; lbSaveSynced(); await lbFetchBoard(i); }
+                else if (r.status === 400) { LB.synced[key] = t; lbSaveSynced(); }   // the board won't take it; stop retrying
+            } catch (e) { LB.status = LB.status === "ready" ? "ready" : "offline"; return; }
+        }
+    });
+}
+
+function initLeaderboard() {
+    if (LB.started) { return; }
+    LB.started = true;
+    lbFetchBoard(LB.level).then(() => { if (LB.status === "ready") { lbSyncAll(false); } });
+}
+
+function lbSubmit() { lbSyncAll(false); }
+
+function lbRows(i) { const b = LB.boards[lbKey(i)]; return b ? b.rows : []; }
+
+function lbRank(i) {
+    const b = LB.boards[lbKey(i)];
+    return b && b.myRank ? { rank: b.myRank, n: b.n } : null;
+}
+
+function lbCommitName() {
+    if (!LB.input) { return; }
+    const nm = lbCleanName(LB.input.value());
+    LB.input.value(nm);
+    if (nm === LB.name) { return; }
+    LB.name = nm;
+    try { localStorage.setItem("maglevName", LB.name); } catch (e) { }
+    lbSyncAll(true);   // re-post this player's times under the new name
+}
+
+function openLeaderboard(i) {
+    initLeaderboard();
+    gameMode = "lb";
+    LV = null;
+    LB.level = i;
+    lbFetchBoard(i);
+}
+
+function lbShowInput(show, x, y, w) {
+    if (!LB.input) {
+        LB.input = createInput(LB.name);
+        LB.input.attribute("maxlength", "14");
+        LB.input.attribute("placeholder", "Your name");
+        LB.input.style("font-size", "14px");
+        LB.input.style("padding", "4px 8px");
+        LB.input.style("border", "1.5px solid #283040");
+        LB.input.style("border-radius", "6px");
+        LB.input.elt.addEventListener("change", lbCommitName);
+        LB.input.elt.addEventListener("blur", lbCommitName);
+        LB.input.hide();
+    }
+    if (show) {
+        LB.input.position(x, y);
+        LB.input.size(w);
+        if (!LB.inputShown) { LB.input.show(); LB.inputShown = true; }
+    } else if (LB.inputShown) {
+        LB.input.hide();
+        LB.inputShown = false;
+    }
+}
+
+function drawLeaderboard() {
+    // fetch the shown level's board when it's missing, and refresh it every 20 s
+    const have = LB.boards[lbKey(LB.level)];
+    if (millis() - LB.lastFetch > (have ? 20000 : 2500)) { LB.lastFetch = millis(); lbFetchBoard(LB.level); }
+    background(230, 240, 250);
+    drawSceneryAt(height - 60, frameCount * 1.5);
+    noStroke();
+    fill(150, 160, 176);
+    rect(0, height - 60, width, 60);
+
+    const w = min(560, width - 24), x = width / 2 - w / 2;
+    let y = 18;
+    fill(20, 30, 50);
+    textAlign(CENTER, CENTER);
+    textSize(min(30, width / 14));
+    text("Leaderboard", width / 2, y + 16);
+    y += 44;
+    const n = LEVELS.length;
+    addButton(x, y, 44, 34, "◀", color(255), () => { LB.level = (LB.level + n - 1) % n; });
+    addButton(x + w - 44, y, 44, 34, "▶", color(255), () => { LB.level = (LB.level + 1) % n; });
+    fill(20);
+    textSize(17);
+    text("Level " + (LB.level + 1) + " · " + LEVELS[LB.level].name, width / 2, y + 17);
+    y += 44;
+
+    const ROW = 28;
+    const maxRows = constrain(floor((height - y - 230) / ROW), 3, 10);
+    const rows = lbRows(LB.level);
+    const myAt = rows.findIndex(r => r.me);
+    const shown = rows.slice(0, maxRows);
+    const extra = myAt >= maxRows ? 1 : 0;
+    const panelH = ROW * (1 + max(shown.length, 1) + extra) + 14;
+    stroke(40);
+    strokeWeight(1.2);
+    fill(255, 255, 255, 235);
+    rect(x, y, w, panelH, 10);
+    noStroke();
+    fill(110);
+    textSize(12);
+    textAlign(LEFT, CENTER);
+    text("RANK", x + 16, y + ROW / 2 + 4);
+    text("NAME", x + 80, y + ROW / 2 + 4);
+    textAlign(RIGHT, CENTER);
+    text("TIME", x + w - 16, y + ROW / 2 + 4);
+    let ry = y + ROW + 4;
+    const drawRow = (r, rank, yy) => {
+        const me = r.me;
+        if (me) { fill(255, 235, 150); rect(x + 6, yy, w - 12, ROW - 2, 6); }
+        else if (rank % 2 === 0) { fill(240, 244, 250); rect(x + 6, yy, w - 12, ROW - 2, 6); }
+        const medal = rank === 1 ? color(212, 170, 20) : rank === 2 ? color(150, 158, 170) : rank === 3 ? color(176, 112, 60) : color(40);
+        fill(medal);
+        textAlign(LEFT, CENTER);
+        textSize(15);
+        text("#" + rank, x + 16, yy + ROW / 2);
+        fill(20);
+        text(r.name + (me ? "  (you)" : ""), x + 80, yy + ROW / 2);
+        textAlign(RIGHT, CENTER);
+        text(fmtTime(r.t), x + w - 16, yy + ROW / 2);
+    };
+    if (shown.length === 0) {
+        fill(110);
+        textAlign(CENTER, CENTER);
+        textSize(14);
+        const msg = LB.status === "ready" ? "No times yet. Be the first!" :
+                    LB.status === "offline" ? "The leaderboard isn't available here." :
+                    LB.status === "error" ? "Couldn't load the leaderboard." : "Loading…";
+        text(msg, width / 2, ry + ROW / 2);
+    }
+    shown.forEach((r, k) => { drawRow(r, k + 1, ry + k * ROW); });
+    if (extra) { drawRow(rows[myAt], myAt + 1, ry + shown.length * ROW); }
+    y += panelH + 12;
+
+    textAlign(CENTER, CENTER);
+    textSize(12.5);
+    fill(70, 80, 100);
+    const bd = LB.boards[lbKey(LB.level)];
+    let note = LB.status === "offline" && LB_SITE ? "Play at " + LB_SITE + " to use the leaderboard." :
+               bd ? bd.n + " player" + (bd.n === 1 ? "" : "s") + " on this level" : "";
+    text(note, width / 2, y + 8);
+    y += 26;
+
+    const canName = LB.status === "ready";
+    if (canName) {
+        fill(20);
+        textAlign(RIGHT, CENTER);
+        textSize(14);
+        text("Your name", width / 2 - 8 - 70, y + 16);
+        lbShowInput(true, width / 2 - 70 + 4, y + 2, 140);
+    } else {
+        lbShowInput(false);
+    }
+    y += 44;
+    addButton(width / 2 - 80, min(y, height - 100), 160, 36, "← Levels (Esc)", color(255), openLevelMenu);
+}
+
+// ---------- Level definitions ----------
+// track(x0, x1, y, kind): guideway from x0 to x1 with its top at y, on a pillar.
+//   kinds: "normal", "flip" (S up: it grabs the car, so jump over it),
+//          "spring" (launch pad), "boost" (motor strip that pushes right).
+// lift(x0, x1, y, amp, period, phase): floating guideway that moves up and down.
+// wall(x, w, h, base): concrete block standing on a surface at height base.
+// ceiling(x0, x1, bottom): concrete overhang; don't jump into it.
+// repeller(x, y): hanging magnet with S facing down: it shoves the car down.
+const LEVELS = [
+    {
+        name: "First Hops", rev: 2, finish: 3900,
+        build(b) {
+            b.sign(380, -200, "← → drive   ↑ / Space jump   ↓ brake");
+            b.track(0, 780);
+            b.sign(620, -200, "Jump the gap!");
+            b.track(1000, 1500);
+            b.checkpoint(1100);
+            b.sign(1350, -230, "Hop up the step");
+            b.track(1500, 2000, -80);
+            b.track(2000, 2400, 0);
+            b.track(2680, 3300);
+            b.wall(3000, 44, 90, 0);
+            b.track(3300, 4300);
+        }
+    },
+    {
+        name: "Stairway", rev: 2, finish: 6000,
+        build(b) {
+            b.sign(420, -200, "Tip: let go of jump early for a short hop");
+            b.track(0, 600);
+            b.track(600, 900, -80);
+            b.track(900, 1200, -160);
+            b.track(1200, 1520, -240);
+            b.checkpoint(1250);
+            b.track(1800, 2000, -240);
+            b.track(2280, 2800, -160);
+            b.checkpoint(2400);
+            b.track(2800, 4700, 0);
+            b.checkpoint(3000);
+            b.wall(3350, 44, 110, 0);
+            b.checkpoint(3700);
+            b.wall(4050, 44, 130, 0);
+            b.sign(4350, -260, "Flipped track: it grabs you. Jump it!");
+            b.track(4700, 4960, 0, "flip");
+            b.track(4960, 5200);
+            b.checkpoint(5000);
+            b.track(5200, 5412, 0, "flip");
+            b.track(5412, 6400);
+        }
+    },
+    {
+        name: "Spring Loaded", rev: 2, finish: 5500,
+        build(b) {
+            b.track(0, 600);
+            b.sign(480, -200, "Spring pads launch you sky-high");
+            b.track(600, 704, 0, "spring");
+            b.track(704, 1500);
+            b.wall(1000, 60, 300, 0);
+            b.checkpoint(1150);
+            b.track(1500, 1604, 0, "spring");
+            b.track(1604, 1700);
+            b.track(1760, 2300, -300);
+            b.checkpoint(1900);
+            b.sign(2150, -520, "Booster strip: you need the speed!");
+            b.track(2300, 2560, -300, "boost");
+            b.track(3200, 3800, -300);
+            b.checkpoint(3300);
+            b.track(3800, 4300, 0);
+            b.track(4300, 4560, 0, "flip");
+            b.track(4560, 5900);
+            b.wall(4900, 44, 100, 0);
+        }
+    },
+    {
+        name: "Elevators", rev: 2, finish: 5200,
+        build(b) {
+            b.track(0, 600);
+            b.sign(440, -200, "Time your jumps: the platforms keep moving");
+            b.lift(800, 956, -60, 80, 190, 0);
+            b.lift(1150, 1306, -60, 80, 190, 48);
+            b.lift(1500, 1656, -60, 80, 190, 96);
+            b.lift(1850, 2006, -60, 80, 190, 144);
+            b.track(2300, 2850, 0);
+            b.checkpoint(2400);
+            b.sign(2650, -230, "Low ceiling over a gap: short hop only");
+            b.ceiling(2850, 3250, -190);
+            b.track(3250, 3750, 0);
+            b.checkpoint(3350);
+            b.track(3750, 4010, 0, "flip");
+            b.track(4010, 4210);
+            b.track(4210, 4422, 0, "flip");
+            b.track(4422, 5600);
+        }
+    },
+    {
+        name: "Gauntlet", rev: 2, finish: 7100,
+        build(b) {
+            b.track(0, 600);
+            b.track(600, 704, 0, "spring");
+            b.track(704, 900);
+            b.track(1000, 1500, -200);
+            b.checkpoint(1100);
+            b.sign(1250, -420, "Repeller overhead: it squashes high jumps");
+            b.repeller(1640, -540);
+            b.track(1800, 2100, -120);
+            b.checkpoint(1900);
+            b.lift(2300, 2456, -150, 90, 150, 0);
+            b.lift(2700, 2856, -150, 90, 150, 75);
+            b.track(3100, 3350, -200);
+            b.checkpoint(3150);
+            b.track(3350, 3610, -200, "boost");
+            b.track(3610, 3820, -200, "flip");
+            b.track(3820, 4100, -200);
+            b.track(4100, 5150, 0);
+            b.checkpoint(4300);
+            b.wall(4650, 44, 120, 0);
+            b.checkpoint(4900);
+            b.sign(5000, -230, "Low ceiling over a gap");
+            b.ceiling(5150, 5500, -170);
+            b.track(5500, 6000, 0);
+            b.checkpoint(5600);
+            b.track(6000, 6260, 0, "flip");
+            b.track(6260, 6420);
+            b.track(6420, 6632, 0, "flip");
+            b.track(6632, 7400);
+        }
+    },
+    {
+        name: "Magnet Master", rev: 2, finish: 7900,
+        build(b) {
+            b.sign(300, -200, "Six down, nine to go: no more hints");
+            b.track(0, 700);
+            b.track(700, 804, 0, "spring");
+            b.track(804, 900);
+            b.track(1000, 1260, -320);
+            b.repeller(1130, -640);
+            b.track(1560, 1800, -320);
+            b.checkpoint(1600);
+            b.lift(2080, 2236, -200, 100, 140, 0);
+            b.lift(2480, 2636, -200, 100, 140, 70);
+            b.track(2900, 3100, -200);
+            b.track(3100, 3360, -200, "flip");
+            b.track(3360, 3600, -200);
+            b.checkpoint(3400);
+            b.track(3600, 3860, -200, "boost");
+            b.track(4400, 5000, -200);
+            b.checkpoint(4600);
+            b.track(5000, 5900, 0);
+            b.wall(5150, 44, 110, 0);
+            b.checkpoint(5300);
+            b.ceiling(5450, 5800, -190);
+            b.track(5900, 6160, 0, "flip");
+            b.track(6160, 6400);
+            b.track(6400, 6660, 0, "flip");
+            b.track(6660, 6900);
+            b.checkpoint(6700);
+            b.track(6900, 8200);
+            b.wall(7200, 44, 130, 0);
+            b.wall(7600, 44, 130, 0);
+        }
+    },
+    {
+        name: "Pillars", rev: 1, finish: 6600,
+        build(b) {
+            b.track(0, 700);
+            b.track(700, 6800, 0);
+            b.wall(1100, 44, 150, 0);
+            b.wall(1450, 44, 158, 0);
+            b.checkpoint(1620);
+            b.wall(1900, 44, 158, 0);
+            b.wall(2150, 44, 158, 0);
+            b.checkpoint(2450);
+            b.wall(2700, 44, 158, 0);
+            b.wall(2980, 44, 150, 0);
+            b.wall(3230, 44, 158, 0);
+            b.checkpoint(3500);
+            b.wall(3800, 44, 158, 0);
+            b.wall(4050, 44, 158, 0);
+            b.wall(4300, 44, 158, 0);
+            b.checkpoint(4550);
+            b.wall(4850, 44, 158, 0);
+            b.wall(5100, 44, 150, 0);
+            b.wall(5350, 44, 158, 0);
+            b.checkpoint(5600);
+            b.wall(5850, 44, 158, 0);
+            b.wall(6100, 44, 158, 0);
+        }
+    },
+    {
+        name: "Zigzag", rev: 1, finish: 6300,
+        build(b) {
+            b.track(0, 600);
+            b.track(800, 1100, -100);
+            b.track(1100, 1400, -200);
+            b.checkpoint(1150);
+            b.track(1650, 1900, -100);
+            b.track(2150, 2450, -200);
+            b.track(2450, 2750, 0);
+            b.checkpoint(2500);
+            b.wall(2950, 44, 110, 0);
+            b.track(2750, 3500, 0);
+            b.track(3750, 4050, -120);
+            b.track(4300, 4600, 0);
+            b.checkpoint(4350);
+            b.track(4600, 4860, 0, "flip");
+            b.track(4860, 5100);
+            b.track(5350, 5650, -160);
+            b.track(5650, 6700, 0);
+            b.checkpoint(5700);
+        }
+    },
+    {
+        name: "Spring Tower", rev: 1, finish: 6200,
+        build(b) {
+            b.track(0, 600);
+            b.track(600, 704, 0, "spring");
+            b.track(704, 800);
+            b.track(900, 1300, -300);
+            b.checkpoint(1000);
+            b.track(1300, 1404, -300, "spring");
+            b.track(1404, 1500, -300);
+            b.track(1620, 2000, -560);
+            b.checkpoint(1700);
+            b.track(2000, 2104, -560, "spring");
+            b.track(2104, 2200, -560);
+            b.track(2340, 2700, -300);
+            b.track(2700, 3200, 0);
+            b.checkpoint(2850);
+            b.track(3200, 3304, 0, "spring");
+            b.track(3304, 3400);
+            b.track(3560, 3900, -300);
+            b.track(3900, 4200, -300, "flip");
+            b.track(4200, 4500, -300);
+            b.checkpoint(4250);
+            b.track(4780, 5200, -100);
+            b.track(5200, 6700, 0);
+            b.checkpoint(5400);
+            b.wall(5800, 44, 130, 0);
+        }
+    },
+    {
+        name: "Conveyor", rev: 1, finish: 7400,
+        build(b) {
+            b.track(0, 700);
+            b.track(700, 980, 0, "boost");
+            b.track(1520, 2100, 0);
+            b.checkpoint(1700);
+            b.track(2100, 2380, 0, "boost");
+            b.track(2840, 3400, -100);
+            b.checkpoint(3000);
+            b.track(3400, 3680, -100, "boost");
+            b.track(3680, 3800, -100);
+            b.track(3800, 4060, -100, "flip");
+            b.track(4060, 4300, -100);
+            b.track(4600, 5000, 0);
+            b.checkpoint(4700);
+            b.track(5000, 5280, 0, "boost");
+            b.track(5720, 6400, -100);
+            b.checkpoint(6000);
+            b.track(6400, 7900, 0);
+            b.wall(6800, 44, 120, 0);
+        }
+    },
+    {
+        name: "Elevator Run", rev: 1, finish: 6700,
+        build(b) {
+            b.track(0, 600);
+            b.lift(800, 956, -60, 100, 150, 0);
+            b.lift(1150, 1306, -60, 100, 150, 38);
+            b.lift(1500, 1656, -60, 100, 150, 75);
+            b.checkpoint(1550);
+            b.lift(1850, 2006, -60, 100, 150, 0);
+            b.lift(2200, 2356, -60, 100, 150, 75);
+            b.track(2650, 3000, -100);
+            b.checkpoint(2700);
+            b.ceiling(3000, 3300, -290);
+            b.track(3300, 3800, -100);
+            b.lift(4050, 4206, -100, 100, 120, 0);
+            b.lift(4400, 4556, -100, 100, 120, 60);
+            b.track(4850, 5300, 0);
+            b.checkpoint(4900);
+            b.track(5300, 5560, 0, "flip");
+            b.track(5560, 5800);
+            b.lift(6050, 6206, -60, 90, 120, 0);
+            b.track(6500, 7300, 0);
+            b.checkpoint(6550);
+        }
+    },
+    {
+        name: "Repeller Alley", rev: 1, finish: 7000,
+        build(b) {
+            b.track(0, 700);
+            b.track(700, 804, 0, "spring");
+            b.track(804, 900);
+            b.track(1000, 1500, -300);
+            b.checkpoint(1100);
+            b.repeller(1350, -640);
+            b.track(1760, 2300, -300);
+            b.repeller(2000, -640);
+            b.checkpoint(1900);
+            b.track(2560, 3000, -120);
+            b.checkpoint(2650);
+            b.repeller(2800, -460);
+            b.track(3260, 3700, -250);
+            b.repeller(3500, -590);
+            b.checkpoint(3350);
+            b.track(3960, 4500, -120);
+            b.track(4500, 4760, -120, "boost");
+            b.track(5120, 5700, -220);
+            b.checkpoint(5300);
+            b.repeller(5500, -640);
+            b.track(5960, 6500, 0);
+            b.checkpoint(6050);
+            b.track(6500, 7400, 0);
+        }
+    },
+    {
+        name: "Flip Frenzy", rev: 1, finish: 7400,
+        build(b) {
+            b.track(0, 700);
+            b.track(700, 960, 0, "flip");
+            b.track(960, 1200);
+            b.track(1200, 1412, 0, "flip");
+            b.track(1412, 1700);
+            b.checkpoint(1500);
+            b.wall(2000, 44, 110, 0);
+            b.track(1700, 2500, 0);
+            b.track(2500, 2760, 0, "flip");
+            b.track(2760, 2900);
+            b.checkpoint(2800);
+            b.track(2900, 3160, 0, "flip");
+            b.track(3160, 3400);
+            b.track(3400, 3660, 0, "flip");
+            b.track(3660, 3900);
+            b.checkpoint(3750);
+            b.track(4150, 4500, -150);
+            b.track(4500, 4760, -150, "flip");
+            b.track(4760, 5000, -150);
+            b.track(5280, 6050, 0);
+            b.checkpoint(5330);
+            b.track(6050, 6310, 0, "flip");
+            b.track(6310, 6470);
+            b.track(6470, 6682, 0, "flip");
+            b.track(6682, 7800);
+            b.checkpoint(6750);
+        }
+    },
+    {
+        name: "Sky Road", rev: 1, finish: 8000,
+        build(b) {
+            b.track(0, 700);
+            b.track(700, 804, 0, "spring");
+            b.track(804, 900);
+            b.track(1050, 1400, -300);
+            b.checkpoint(1100);
+            b.track(1400, 1660, -300, "boost");
+            b.track(2200, 2700, -300);
+            b.checkpoint(2450);
+            b.lift(3000, 3156, -250, 100, 140, 0);
+            b.lift(3400, 3556, -250, 100, 140, 70);
+            b.track(3850, 4250, -250);
+            b.checkpoint(3900);
+            b.repeller(4050, -600);
+            b.track(4250, 4510, -250, "flip");
+            b.track(4510, 4750, -250);
+            b.track(5030, 5400, -100);
+            b.track(5400, 6300, 0);
+            b.checkpoint(5500);
+            b.wall(5600, 44, 130, 0);
+            b.ceiling(6300, 6550, -190);
+            b.track(6550, 7000, 0);
+            b.checkpoint(6700);
+            b.track(7000, 7260, 0, "flip");
+            b.track(7260, 7400);
+            b.track(7400, 8600, 0);
+        }
+    },
+    {
+        name: "Grand Finale", rev: 1, finish: 9500,
+        build(b) {
+            b.sign(300, -200, "Fifteen. Everything you learned, at once");
+            b.track(0, 700);
+            b.track(700, 804, 0, "spring");
+            b.track(804, 900);
+            b.track(1000, 1260, -320);
+            b.repeller(1130, -640);
+            b.track(1560, 1800, -320);
+            b.checkpoint(1600);
+            b.lift(2080, 2236, -200, 110, 130, 0);
+            b.lift(2480, 2636, -200, 110, 130, 65);
+            b.track(2900, 3100, -200);
+            b.track(3100, 3360, -200, "flip");
+            b.track(3360, 3600, -200);
+            b.checkpoint(3400);
+            b.track(3600, 3860, -200, "boost");
+            b.track(4500, 5000, -200);
+            b.checkpoint(4600);
+            b.track(5000, 6600, 0);
+            b.wall(5150, 44, 120, 0);
+            b.checkpoint(5400);
+            b.ceiling(5600, 6000, -185);
+            b.checkpoint(6250);
+            b.track(6600, 6860, 0, "flip");
+            b.track(6860, 7000);
+            b.track(7000, 7212, 0, "flip");
+            b.track(7212, 7500);
+            b.track(7500, 7604, 0, "spring");
+            b.track(7604, 7700);
+            b.track(7820, 8200, -300);
+            b.checkpoint(7900);
+            b.repeller(8050, -640);
+            b.track(8460, 8800, -150);
+            b.track(8800, 9060, -150, "flip");
+            b.track(9060, 9300, -150);
+            b.checkpoint(9100);
+            b.track(9300, 10300, 0);
+            b.wall(9650, 44, 130, 0);
+        }
+    }
+];
+
+function buildLevel(index) {
+    let def = LEVELS[index];
+    let lv = {
+        index, def, mags: [], blocks: [], signs: [], movers: [], checkpoints: [],
+        finishX: def.finish, time: 0, tick: 0, deaths: 0, dead: false, deadTimer: 0,
+        done: false, jumpBuf: 0, jumpGrace: 0, coyote: 0, facing: 1, msg: null,
+        particles: [], respawnX: 120, newBest: false
+    };
+    let addTrack = (x0, x1, y, kind, floating) => {
+        let n = max(1, round((x1 - x0) / LV_SPACING));
+        let step = (x1 - x0) / n;
+        let group = [];
+        for (let i = 0; i < n; i++) {
+            let m = new BarMagnet(x0 + step * (i + 0.5), y + LV_MAG_H / 2, LV_MAG_W, LV_MAG_H, kind === "flip" ? 180 : 0);
+            m.strength = LV_TRACK_STRENGTH;
+            m.pinned = true;
+            m.kind = kind;
+            m.isTrack = kind !== "flip";
+            m.flash = 0;
+            lv.mags.push(m);
+            group.push(m);
+        }
+        if (!floating) { lv.blocks.push({ x: x0, y: y + LV_MAG_H, w: x1 - x0, h: 900, kind: "pillar" }); }
+        return group;
+    };
+    let b = {
+        track(x0, x1, y = 0, kind = "normal") { addTrack(x0, x1, y, kind, false); },
+        lift(x0, x1, y, amp, period, phase) {
+            let mags = addTrack(x0, x1, y, "normal", true);
+            let plate = { x: x0, y: y + LV_MAG_H, w: x1 - x0, h: 14, kind: "plate" };
+            lv.blocks.push(plate);
+            lv.movers.push({ mags, base: mags.map(m => m.y), plate, plateBase: plate.y, amp, period, phase });
+        },
+        wall(x, w, h, base = 0) { lv.blocks.push({ x, y: base - h, w, h, kind: "wall" }); },
+        ceiling(x0, x1, bottom) { lv.blocks.push({ x: x0, y: bottom - 900, w: x1 - x0, h: 900, kind: "ceiling" }); },
+        repeller(x, y) {
+            let m = new BarMagnet(x, y, 44, 90, 0);
+            m.strength = 300;
+            m.pinned = true;
+            m.kind = "repeller";
+            m.flash = 0;
+            lv.mags.push(m);
+        },
+        sign(x, y, text) { lv.signs.push({ x, y, text }); },
+        checkpoint(x) { lv.checkpoints.push({ x, reached: false }); }
+    };
+    def.build(b);
+    lv.blocks.push({ x: -70, y: -380, w: 70, h: 1280, kind: "wall" });   // the start of the line
+    lv.car = new BarMagnet(lv.respawnX, 0, CAR_W, CAR_H, 180);
+    lv.car.strength = 220;
+    placeCarAt(lv, lv.respawnX);
+    return lv;
+}
+
+// Top of the guideway (normal / spring / boost) under world x, or null over a gap.
+function trackTopAt(lv, x) {
+    let best = null;
+    for (const m of lv.mags) {
+        if (!m.isTrack || abs(m.x - x) > LV_SPACING / 2 + 2) { continue; }
+        let top = m.y - LV_MAG_H / 2;
+        if (best === null || top > best) { best = top; }
+    }
+    return best;
+}
+
+function placeCarAt(lv, x) {
+    let top = trackTopAt(lv, x);
+    let car = lv.car;
+    car.x = x;
+    car.y = (top === null ? 0 : top) - TRAIN_RIDE;
+    car.vx = 0;
+    car.vy = 0;
+    car.updatePolePositions();
+    lv.jumpGrace = 0;
+    lv.jumpBuf = 0;
+    lv.coyote = 0;
+    for (const m of lv.mags) { m.coil = 0; m.flash = 0; }
+}
+
+function openLevelMenu() {
+    initLeaderboard();
+    gameMode = "menu";
+    LV = null;
+    isEditingAngle = false;
+}
+
+function startLevel(i) {
+    initLeaderboard();
+    LV = buildLevel(i);
+    gameMode = "level";
+    camX = LV.car.x - width * 0.35;
+    camY = -groundScreenY();
+}
+
+// Where world y = 0 (ground-level guideway) sits on screen; higher on touch screens
+// so the on-screen buttons don't cover the track.
+function groundScreenY() {
+    return height - (isTouchDevice ? 200 : 120);
+}
+
+function exitToSandbox() {
+    gameMode = "sandbox";
+    LV = null;
+    windowResized();
+}
+
+// ---------- Input ----------
+function heldPoints() {
+    if (touches && touches.length > 0) { return touches; }
+    return mouseIsPressed ? [{ x: mouseX, y: mouseY }] : [];
+}
+
+function touchButtons() {
+    let r = 40, y = height - 62;
+    return [
+        { id: "left", x: 62, y, r, label: "◀" },
+        { id: "right", x: 158, y, r, label: "▶" },
+        { id: "jump", x: width - 70, y, r: 48, label: "JUMP" }
+    ];
+}
+
+function touchButtonAt(px, py) {
+    if (!isTouchDevice) { return null; }
+    for (const b of touchButtons()) {
+        if (dist(px, py, b.x, b.y) <= b.r + 8) { return b.id; }
+    }
+    return null;
+}
+
+function queueJump() {
+    if (LV && !LV.dead && !LV.done) { LV.jumpBuf = 8; }
+}
+
+function levelKeyPressed() {
+    if (document.activeElement && document.activeElement.tagName === "INPUT") {
+        if (keyCode === ENTER || keyCode === RETURN || keyCode === ESCAPE) { document.activeElement.blur(); }
+        return true;   // let the name box have the keys
+    }
+    if (gameMode === "lb") {
+        if (keyCode === ESCAPE) { openLevelMenu(); }
+        if (keyCode === LEFT_ARROW) { LB.level = (LB.level + LEVELS.length - 1) % LEVELS.length; }
+        if (keyCode === RIGHT_ARROW) { LB.level = (LB.level + 1) % LEVELS.length; }
+        return false;
+    }
+    if (gameMode === "menu") {
+        if (keyCode === ESCAPE) { exitToSandbox(); }
+        let n = parseInt(key);
+        if (n >= 1 && n <= LEVELS.length) { startLevel(n - 1); }
+        return false;
+    }
+    if (keyCode === ESCAPE) { openLevelMenu(); return false; }
+    if (key === "r" || key === "R") { startLevel(LV.index); return false; }
+    if (key === "t" || key === "T") { fieldMode = fieldMode === 2 ? 0 : 2; return false; }
+    if (LV.done && (keyCode === ENTER || keyCode === RETURN)) {
+        if (LV.index + 1 < LEVELS.length) { startLevel(LV.index + 1); } else { openLevelMenu(); }
+        return false;
+    }
+    if (keyCode === UP_ARROW || key === " " || key === "w" || key === "W") { queueJump(); }
+    return false;
+}
+
+function levelMousePressed() {
+    for (let i = uiRects.length - 1; i >= 0; i--) {
+        let r = uiRects[i];
+        if (mouseX >= r.x && mouseX <= r.x + r.w && mouseY >= r.y && mouseY <= r.y + r.h) {
+            r.action();
+            return;
+        }
+    }
+    if (gameMode === "level" && touchButtonAt(mouseX, mouseY) === "jump") { queueJump(); }
+}
+
+function levelInput() {
+    let left = keyIsDown(LEFT_ARROW) || keyIsDown(65);
+    let right = keyIsDown(RIGHT_ARROW) || keyIsDown(68);
+    let brake = keyIsDown(DOWN_ARROW) || keyIsDown(83);
+    for (const t of heldPoints()) {
+        let id = touchButtonAt(t.x, t.y);
+        if (id === "left") { left = true; }
+        if (id === "right") { right = true; }
+    }
+    let jumpHeld = keyIsDown(UP_ARROW) || keyIsDown(87) || keyIsDown(32);
+    for (const t of heldPoints()) {
+        if (touchButtonAt(t.x, t.y) === "jump") { jumpHeld = true; }
+    }
+    return { thrust: (right ? 1 : 0) - (left ? 1 : 0), brake, jumpHeld };
+}
+
+// ---------- Simulation ----------
+function levelStep() {
+    let lv = LV;
+    let car = lv.car;
+    lv.tick++;
+    if (!lv.done) { lv.time++; }
+
+    // Moving platforms
+    for (const mv of lv.movers) {
+        let off = mv.amp * sin((lv.tick + mv.phase) * 360 / mv.period);
+        mv.mags.forEach((m, i) => { let ny = mv.base[i] + off; m.moveVy = ny - m.y; m.y = ny; m.updatePolePositions(); });
+        mv.plate.y = mv.plateBase + off;
+    }
+
+    let near = lv.mags.filter(m => abs(m.x - car.x) < 420 && abs(m.y - car.y) < 420);
+
+    // What's under the car?
+    let bottom = car.y + CAR_H / 2;
+    let gap = Infinity, support = null;
+    for (const m of near) {
+        if (!m.isTrack || abs(m.x - car.x) > CAR_W / 2 + 10) { continue; }
+        let top = m.y - LV_MAG_H / 2;
+        if (top < bottom - 8) { continue; }
+        if (top - bottom < gap) { gap = top - bottom; support = m; }
+    }
+    let grounded = gap < 95;
+    let zone = gap < 135;
+    if (grounded && lv.jumpGrace === 0) { lv.coyote = 7; } else if (lv.coyote > 0) { lv.coyote--; }
+
+    let input = lv.done ? { thrust: 0, brake: true, jumpHeld: false } : levelInput();
+    if (input.thrust !== 0) { lv.facing = input.thrust; }
+
+    // Spring pads fire when the car rides over them.
+    if (grounded && support && support.kind === "spring" && lv.jumpGrace === 0) {
+        car.vy = -LV_SPRING_V;
+        lv.jumping = false;
+        lv.jumpGrace = 24;
+        lv.coyote = 0;
+        for (const m of near) { if (m.kind === "spring") { m.flash = 1; } }
+    }
+
+    // Jump: the coils under the car fire together. Buffered + coyote time so it feels fair.
+    if (lv.jumpBuf > 0) {
+        lv.jumpBuf--;
+        if (lv.coyote > 0 && lv.jumpGrace === 0) {
+            car.vy = -LV_JUMP_V;
+            lv.jumping = true;
+            lv.jumpGrace = 14;
+            lv.coyote = 0;
+            lv.jumpBuf = 0;
+            for (const m of near) {
+                if (m.isTrack && abs(m.x - car.x) < CAR_W / 2 + 20 && m.y > car.y && m.y - car.y < 220) { m.flash = 1; }
+            }
+        }
+    }
+
+    // Linear motor, as in the sandbox: a travelling coil pattern around the car.
+    let boosting = grounded && support && support.kind === "boost";
+    let dir = 0;
+    if (boosting) {
+        if (car.vx < LV_BOOST_MAX) { dir = 1; }
+    } else if (input.brake) {
+        if (abs(car.vx) > 0.15) { dir = -Math.sign(car.vx); }
+        car.vx = abs(car.vx) <= BRAKE_DECEL ? 0 : car.vx - Math.sign(car.vx) * BRAKE_DECEL;
+    } else if (input.thrust !== 0 && input.thrust * car.vx < LV_MAX) {
+        dir = input.thrust;
+    }
+    let cx = car.x + car.vx * 3;
+    for (const m of near) {
+        if (!m.isTrack) { continue; }
+        let target = 0;
+        if (dir !== 0 && m.y > car.y && m.y - car.y < 240) {
+            let rel = m.x - cx;
+            if (abs(rel) <= COIL_REACH && abs(rel) > 4) { target = rel > 0 ? -dir : dir; }
+        }
+        m.coil = lerp(m.coil, target, 0.55);
+        if (abs(m.coil) < 0.01) { m.coil = 0; }
+    }
+
+    // Magnetic forces on the car from everything nearby.
+    let forceScale = 0.08;
+    let fx = 0, fy = zone ? LV_G_ZONE : LV_G_AIR;
+    let fxTrack = 0;   // sideways push from the guideway magnets themselves
+    let pA = [{ x: car.x1, y: car.y1, s: 1 }, { x: car.x2, y: car.y2, s: -1 }];
+    let coilStrength = LV_COIL * (boosting ? 1.8 : 1);
+    for (const m of near) {
+        let pB = [{ x: m.x1, y: m.y1, s: 1 }, { x: m.x2, y: m.y2, s: -1 }];
+        for (let a = 0; a < 2; a++) {
+            for (let k = 0; k < 2; k++) {
+                let dx = pA[a].x - pB[k].x, dy = pA[a].y - pB[k].y;
+                let dSq = max(dx * dx + dy * dy, 600), d = Math.sqrt(dSq);
+                let f = (pA[a].s * pB[k].s * car.strength * m.strength * forceScale) / dSq;
+                if (m.isTrack) { fxTrack += f * dx / d; } else { fx += f * dx / d; }
+                fy += f * dy / d;
+            }
+            if (m.isTrack && m.coil !== 0 && !input.brake) {
+                let dx = pA[a].x - m.x1, dy = pA[a].y - m.y1;
+                let dSq = max(dx * dx + dy * dy, 600), d = Math.sqrt(dSq);
+                let f = (pA[a].s * Math.sign(m.coil) * car.strength * coilStrength * abs(m.coil) * forceScale) / dSq;
+                fx += f * dx / d;   // thrust only: the motor shouldn't change the ride height
+            }
+        }
+    }
+    if (!grounded && input.thrust !== 0 && input.thrust * car.vx < LV_MAX) { fx += input.thrust * LV_AIR_CTRL; }
+
+    // Let go of jump early for a short hop.
+    if (lv.jumping) {
+        if (car.vy >= 0) { lv.jumping = false; }
+        else if (!input.jumpHeld) { car.vy *= 0.55; lv.jumping = false; }
+    }
+
+    // Eddy-current damping acts on motion relative to the guideway underneath,
+    // so the car rides a moving platform instead of lagging behind it.
+    // Repelling magnets can't hold the car still sideways (Earnshaw's theorem), so
+    // like a real maglev it has guidance magnets: parked on the guideway with no
+    // input, they cancel the sideways push and let it settle.
+    let parked = grounded && input.thrust === 0 && !boosting;
+    car.vx = parked ? (car.vx + fx) * 0.96 : (car.vx + fx + fxTrack) * 0.995;
+    if (boosting && car.vx < LV_BOOST_MAX) { car.vx = min(LV_BOOST_MAX, car.vx + 0.6); }   // booster strip
+    let sv = (support && support.moveVy) || 0;
+    if (zone && lv.jumpGrace === 0) { car.vy = sv + (car.vy + fy - sv) * 0.86; }
+    else { car.vy = (car.vy + fy) * 0.995; }
+    if (lv.jumpGrace > 0) { lv.jumpGrace--; }
+    car.vx = constrain(car.vx, -LV_BOOST_MAX, LV_BOOST_MAX);
+    car.vy = constrain(car.vy, -24, 22);
+    car.x += car.vx;
+    car.y += car.vy;
+    car.updatePolePositions();
+
+    collideCar(near);
+    if (lv.dead) { return; }
+
+    for (const m of near) { if (m.flash > 0) { m.flash = max(0, m.flash - 0.06); } }
+
+    // Down in a gap: the car's roof is below every nearby track top (or it's off the bottom).
+    // Without this it can end up wedged against a pillar, held there by the magnets.
+    let lowestTop = -Infinity;
+    for (const m of near) {
+        if ((m.isTrack || m.kind === "flip") && abs(m.x - car.x) < 260) { lowestTop = max(lowestTop, m.y - LV_MAG_H / 2); }
+    }
+    if (car.y > DEATH_Y || (lowestTop > -Infinity && car.y - CAR_H / 2 > lowestTop + 5)) { killCar("You fell!"); return; }
+
+    for (const cp of lv.checkpoints) {
+        if (!cp.reached && car.x > cp.x && !lv.done) {
+            cp.reached = true;
+            lv.respawnX = cp.x;
+            lv.msg = { text: "Checkpoint", t: 80 };
+        }
+    }
+    if (!lv.done && car.x > lv.finishX) {
+        lv.done = true;
+        let prev = getBest(lv.index);
+        lv.newBest = prev === undefined || lv.time < prev;
+        if (lv.newBest) { setBest(lv.index, lv.time); }
+        lbSubmit();
+    }
+}
+
+function collideCar(near) {
+    let lv = LV, car = lv.car;
+    let hx = CAR_W / 2, hy = CAR_H / 2;
+    let solids = [];
+    for (const b of lv.blocks) {
+        if (b.x > car.x + hx + 30 || b.x + b.w < car.x - hx - 30) { continue; }
+        solids.push({ l: b.x, r: b.x + b.w, t: b.y, b: b.y + b.h, kind: b.kind });
+    }
+    for (const m of near) {
+        let e = halfExtents(m);
+        solids.push({ l: m.x - e.hx, r: m.x + e.hx, t: m.y - e.hy, b: m.y + e.hy, kind: m.kind });
+    }
+    for (const s of solids) {
+        let ox = min(car.x + hx, s.r) - max(car.x - hx, s.l);
+        let oy = min(car.y + hy, s.b) - max(car.y - hy, s.t);
+        if (ox <= 0 || oy <= 0) { continue; }
+        if (s.kind === "flip") { killCar("Zapped by a flipped track!"); return; }
+        if (ox < oy) {
+            if (car.x < (s.l + s.r) / 2) { car.x -= ox; if (car.vx > 0) { car.vx = 0; } }
+            else { car.x += ox; if (car.vx < 0) { car.vx = 0; } }
+        } else if (car.y < (s.t + s.b) / 2) {
+            car.y -= oy;
+            if (car.vy > 0) { car.vy = 0; }
+            car.vx *= 0.97;
+            lv.coyote = 7;
+        } else {
+            car.y += oy;
+            if (car.vy < 0) { car.vy = 0; }
+        }
+    }
+    car.updatePolePositions();
+}
+
+function killCar(reason) {
+    let lv = LV;
+    if (lv.dead || lv.done) { return; }
+    lv.dead = true;
+    lv.deadTimer = 50;
+    lv.deaths++;
+    lv.msg = { text: reason, t: 70 };
+    for (let i = 0; i < 26; i++) {
+        let a = random(360), s = random(2, 7);
+        lv.particles.push({ x: lv.car.x, y: lv.car.y, vx: cos(a) * s, vy: sin(a) * s - 2, life: 40 + random(20), red: i % 2 === 0 });
+    }
+}
+
+function respawnCar() {
+    LV.dead = false;
+    placeCarAt(LV, LV.respawnX);
+}
+
+// ---------- Drawing ----------
+function drawLevelMode() {
+    uiRects = [];
+    if (gameMode === "menu") { lbShowInput(false); drawLevelMenu(); return; }
+    if (gameMode === "lb") { drawLeaderboard(); return; }
+    lbShowInput(false);
+    let lv = LV;
+    if (lv.dead) {
+        lv.tick++;
+        lv.time++;
+        if (--lv.deadTimer <= 0) { respawnCar(); }
+    } else {
+        levelStep();
+    }
+
+    // Camera: car a third of the way across, looking ahead in the direction of travel;
+    // the ground stays near the bottom unless the car climbs high.
+    let car = lv.car;
+    if (!lv.dead) {
+        camX = lerp(camX, car.x - width * 0.35 + car.vx * 10, 0.15);
+        let camY0 = -groundScreenY();
+        camY = lerp(camY, min(camY0, car.y - height * 0.38), 0.12);
+    }
+
+    background(230, 240, 250);
+    drawSceneryAt(-camY - 20, camX);
+
+    push();
+    translate(-camX, -camY);
+    let view = { l: camX, r: camX + width, t: camY, b: camY + height };
+    drawLevelWorld(view);
+    pop();
+
+    drawLevelHUD();
+    drawTouchControls();
+    if (lv.done) { drawFinishPanel(); }
+}
+
+function drawLevelWorld(view) {
+    let lv = LV;
+    // the chasm below the guideway
+    noStroke();
+    fill(196, 208, 224);
+    rect(view.l, 140, width, max(0, view.b - 140));
+
+    let onScreen = lv.mags.filter(m => m.x > view.l - 80 && m.x < view.r + 80 && m.y > view.t - 120 && m.y < view.b + 120);
+
+    // signs
+    for (const s of lv.signs) {
+        if (s.x < view.l - 400 || s.x > view.r + 400) { continue; }
+        textSize(13);
+        let tw = textWidth(s.text) + 20;
+        stroke(110, 110, 120);
+        strokeWeight(3);
+        line(s.x, s.y + 14, s.x, trackTopAt(lv, s.x) ?? 0);
+        noStroke();
+        fill(255, 255, 255, 235);
+        stroke(70, 80, 100);
+        strokeWeight(1.2);
+        rect(s.x - tw / 2, s.y - 14, tw, 28, 6);
+        noStroke();
+        fill(30, 40, 60);
+        textAlign(CENTER, CENTER);
+        text(s.text, s.x, s.y);
+    }
+
+    // checkpoints and finish
+    for (const cp of lv.checkpoints) {
+        let top = trackTopAt(lv, cp.x) ?? 0;
+        stroke(90, 90, 100);
+        strokeWeight(3);
+        line(cp.x, top, cp.x, top - 150);
+        noStroke();
+        fill(cp.reached ? color(60, 190, 110) : color(200, 200, 210));
+        triangle(cp.x, top - 150, cp.x + 34, top - 138, cp.x, top - 126);
+    }
+    let ftop = trackTopAt(lv, lv.finishX) ?? 0;
+    for (let i = 0; i < 12; i++) {
+        for (let j = 0; j < 2; j++) {
+            fill((i + j) % 2 === 0 ? 30 : 250);
+            rect(lv.finishX + j * 12, ftop - 240 + i * 20, 12, 20);
+        }
+    }
+    fill(30);
+    textSize(16);
+    textAlign(CENTER, BOTTOM);
+    text("FINISH", lv.finishX + 12, ftop - 246);
+
+    drawCoilGlow(onScreen);
+    for (const m of onScreen) {
+        if (m.flash > 0.03) {
+            fill(255, 200, 60, 140 * m.flash);
+            ellipse(m.x, m.y - LV_MAG_H / 2, 90, 60);
+        }
+    }
+
+    // field lines around the car (and any repellers in view)
+    let shaping = onScreen.concat([lv.car]);
+    let spawners = [lv.car].concat(onScreen.filter(m => m.kind === "repeller"));
+    let bounds = { l: view.l - 20, r: view.r + 20, t: view.t - 20, b: view.b + 20 };
+    noFill();
+    stroke(90, 120, 160, 120);
+    strokeWeight(1.4);
+    if (!lv.dead && fieldMode !== 2) {
+        for (const sp of spawners) {
+            let nLines = 8;
+            let seeds = [[sp.x1, sp.y1, 1, poleSeedAngles(sp, true, nLines)], [sp.x2, sp.y2, -1, poleSeedAngles(sp, false, nLines)]];
+            for (const [px, py, d, angs] of seeds) {
+                for (const ang of angs) {
+                    let pts = traceSingleLine(px + 10 * cos(ang), py + 10 * sin(ang), d, shaping, bounds);
+                    if (!pts) { continue; }
+                    beginShape();
+                    for (let j = 0; j < pts.length; j += 2) { vertex(pts[j], pts[j + 1]); }
+                    endShape();
+                }
+            }
+        }
+    }
+
+    // blocks
+    for (const b of lv.blocks) {
+        if (b.x > view.r + 20 || b.x + b.w < view.l - 20) { continue; }
+        if (b.kind === "pillar") {
+            noStroke();
+            fill(150, 160, 176);
+            rect(b.x + 6, b.y, b.w - 12, b.h);
+            fill(132, 142, 160);
+            rect(b.x + 6, b.y, b.w - 12, 8);
+        } else if (b.kind === "plate") {
+            stroke(70, 80, 95);
+            strokeWeight(1);
+            fill(120, 130, 148);
+            rect(b.x, b.y, b.w, b.h, 3);
+        } else {
+            stroke(60, 66, 80);
+            strokeWeight(1.5);
+            fill(118, 126, 142);
+            rect(b.x, b.y, b.w, b.h, 2);
+            // hazard stripes on the exposed edge
+            noStroke();
+            let edgeY = b.kind === "ceiling" ? b.y + b.h - 10 : b.y;
+            for (let x = b.x; x < b.x + b.w; x += 16) {
+                fill(((x - b.x) / 16) % 2 === 0 ? color(245, 200, 40) : color(40, 40, 40));
+                rect(x, edgeY, min(16, b.x + b.w - x), 10);
+            }
+        }
+    }
+
+    // repeller mounts
+    for (const m of onScreen) {
+        if (m.kind !== "repeller") { continue; }
+        stroke(80, 80, 90);
+        strokeWeight(3);
+        line(m.x, m.y - 45, m.x, view.t - 10);
+    }
+
+    for (const m of onScreen) { m.draw(false, false, false); }
+
+    // markers on special track
+    for (const m of onScreen) {
+        let top = m.y - LV_MAG_H / 2;
+        if (m.kind === "flip") {
+            let pulse = 0.5 + 0.5 * sin(lv.tick * 8);
+            noFill();
+            stroke(255, 60, 60, 120 + 120 * pulse);
+            strokeWeight(3);
+            rect(m.x - LV_MAG_W / 2 - 3, top - 3, LV_MAG_W + 6, LV_MAG_H + 6, 4);
+            noStroke();
+            fill(220, 40, 40);
+            textSize(16);
+            textAlign(CENTER, BOTTOM);
+            text("⚠", m.x, top - 6);
+        } else if (m.kind === "spring") {
+            noStroke();
+            fill(255, 190, 30);
+            triangle(m.x - 12, top - 6, m.x + 12, top - 6, m.x, top - 24);
+            rect(m.x - LV_MAG_W / 2, top - 5, LV_MAG_W, 5);
+        } else if (m.kind === "boost") {
+            noStroke();
+            let shift = (lv.tick * 2) % 20;
+            fill(60, 200, 120, 200);
+            for (let k = -1; k < 2; k++) {
+                let ax = m.x - 12 + k * 14 + shift / 2;
+                triangle(ax, top - 18, ax, top - 6, ax + 9, top - 12);
+            }
+        }
+    }
+    drawCoilOutlines(onScreen);
+
+    // the car
+    if (!lv.dead) {
+        lv.car.draw(false, false, false);
+        let c = lv.car;
+        let hxp = c.x + lv.facing * (CAR_W / 2 - 7);
+        noStroke();
+        fill(255, 230, 120, 110);
+        ellipse(hxp + lv.facing * 6, c.y - CAR_H / 4, 26, 18);
+        fill(255, 235, 150);
+        stroke(60);
+        strokeWeight(1);
+        ellipse(hxp, c.y - CAR_H / 4, 8, 8);
+    }
+
+    // particles
+    noStroke();
+    for (let i = lv.particles.length - 1; i >= 0; i--) {
+        let p = lv.particles[i];
+        p.x += p.vx; p.y += p.vy; p.vy += 0.25; p.life--;
+        fill(p.red ? color(220, 40, 40, p.life * 5) : color(40, 60, 210, p.life * 5));
+        rect(p.x - 4, p.y - 4, 8, 8);
+        if (p.life <= 0) { lv.particles.splice(i, 1); }
+    }
+}
+
+function addButton(x, y, w, h, label, bg, action) {
+    stroke(40);
+    strokeWeight(1.2);
+    let hover = mouseX >= x && mouseX <= x + w && mouseY >= y && mouseY <= y + h;
+    fill(hover ? lerpColor(bg, color(255), 0.35) : bg);
+    rect(x, y, w, h, 6);
+    noStroke();
+    fill(20);
+    textSize(12.5);
+    textAlign(CENTER, CENTER);
+    text(label, x + w / 2, y + h / 2);
+    uiRects.push({ x, y, w, h, action });
+}
+
+function fmtTime(frames) { return nf(frames / 60, 1, 2) + " s"; }
+
+function drawLevelHUD() {
+    let lv = LV;
+    let w = 230, h = 70;
+    stroke(40);
+    strokeWeight(1.2);
+    fill(255, 255, 255, 230);
+    rect(12, 12, w, h, 6);
+    noStroke();
+    fill(20);
+    textAlign(LEFT, CENTER);
+    textSize(13.5);
+    text("Level " + (lv.index + 1) + " · " + lv.def.name, 22, 29);
+    textSize(12);
+    let best = getBest(lv.index);
+    text("Time " + fmtTime(lv.time) + (best !== undefined ? "    Best " + fmtTime(best) : ""), 22, 49);
+    text("Falls " + lv.deaths + "    Speed " + nf(abs(lv.car.vx) * 0.6, 1, 1) + " m/s", 22, 67);
+
+    addButton(width - 108, 12, 96, 30, "Levels (Esc)", color(255, 205, 120), openLevelMenu);
+    addButton(width - 214, 12, 98, 30, "Restart (R)", color(255, 255, 255), () => startLevel(lv.index));
+
+    if (lv.msg && lv.msg.t > 0) {
+        lv.msg.t--;
+        let a = min(255, lv.msg.t * 8);
+        textSize(22);
+        textAlign(CENTER, CENTER);
+        let tw = textWidth(lv.msg.text) + 36;
+        fill(255, 255, 255, a * 0.9);
+        stroke(40, 40, 40, a);
+        rect(width / 2 - tw / 2, 100, tw, 44, 8);
+        noStroke();
+        fill(20, 20, 20, a);
+        text(lv.msg.text, width / 2, 122);
+    }
+}
+
+function drawTouchControls() {
+    if (!isTouchDevice || LV.done) { return; }
+    let held = heldPoints().map(t => touchButtonAt(t.x, t.y));
+    for (const b of touchButtons()) {
+        let on = held.includes(b.id);
+        stroke(40, 40, 40, 160);
+        strokeWeight(1.5);
+        fill(255, 255, 255, on ? 230 : 140);
+        ellipse(b.x, b.y, b.r * 2, b.r * 2);
+        noStroke();
+        fill(30, 30, 30, 220);
+        textAlign(CENTER, CENTER);
+        textSize(b.id === "jump" ? 16 : 22);
+        text(b.label, b.x, b.y);
+    }
+}
+
+function drawFinishPanel() {
+    let lv = LV;
+    let w = min(360, width - 40), h = 252;
+    let x = width / 2 - w / 2, y = height / 2 - h / 2 - 30;
+    fill(0, 0, 0, 60);
+    noStroke();
+    rect(0, 0, width, height);
+    stroke(40);
+    strokeWeight(1.5);
+    fill(255);
+    rect(x, y, w, h, 10);
+    noStroke();
+    fill(20);
+    textAlign(CENTER, CENTER);
+    textSize(22);
+    text("Level complete!", width / 2, y + 32);
+    textSize(15);
+    text("Time " + fmtTime(lv.time) + "   ·   Falls " + lv.deaths, width / 2, y + 68);
+    fill(lv.newBest ? color(30, 150, 80) : color(90));
+    text(lv.newBest ? "New best time!" : "Best " + fmtTime(getBest(lv.index)), width / 2, y + 94);
+    let rk = lbRank(lv.index);
+    fill(60, 70, 110);
+    text(rk ? "Leaderboard rank #" + rk.rank + " of " + rk.n :
+         LB.status === "ready" ? "Posting your time…" : "", width / 2, y + 122);
+    let bw = (w - 48) / 3;
+    let hasNext = lv.index + 1 < LEVELS.length;
+    addButton(x + 12, y + h - 104, w - 24, 36, "🏆 View leaderboard", color(255, 236, 160), () => openLeaderboard(lv.index));
+    addButton(x + 12, y + h - 56, bw, 40, "Retry (R)", color(255), () => startLevel(lv.index));
+    addButton(x + 24 + bw, y + h - 56, bw, 40, "Levels", color(255, 205, 120), openLevelMenu);
+    addButton(x + 36 + 2 * bw, y + h - 56, bw, 40, hasNext ? "Next ⏎" : "All done ⏎", color(190, 250, 200),
+        () => hasNext ? startLevel(lv.index + 1) : openLevelMenu());
+}
+
+function drawLevelMenu() {
+    background(230, 240, 250);
+    drawSceneryAt(height - 60, frameCount * 1.5);
+    noStroke();
+    fill(150, 160, 176);
+    rect(0, height - 60, width, 60);
+
+    fill(20, 30, 50);
+    textAlign(CENTER, CENTER);
+    textSize(min(40, width / 12));
+    text("Maglev Parkour", width / 2, 70);
+    textSize(14);
+    fill(60, 70, 90);
+    text("Drive a levitating magnet car over gaps, steps and magnetic traps.", width / 2, 108);
+    text("← → drive   ·   ↑ / W / Space jump   ·   ↓ brake   ·   R restart   ·   Esc menu", width / 2, 130);
+
+    let cols = width >= 1000 ? 6 : width >= 560 ? 3 : 2;
+    let cw = min(160, (width - 40 - (cols - 1) * 14) / cols), ch = 112;
+    let rows = ceil(LEVELS.length / cols);
+    let startY = 160;
+    for (let i = 0; i < LEVELS.length; i++) {
+        let r = floor(i / cols), c = i % cols;
+        let inRow = min(cols, LEVELS.length - r * cols);
+        let rowW = inRow * cw + (inRow - 1) * 14;
+        let x = width / 2 - rowW / 2 + c * (cw + 14);
+        let y = startY + r * (ch + 14);
+        let best = getBest(i);
+        let hover = mouseX >= x && mouseX <= x + cw && mouseY >= y && mouseY <= y + ch;
+        stroke(40);
+        strokeWeight(hover ? 2.5 : 1.2);
+        fill(best !== undefined ? color(225, 248, 230) : color(255));
+        rect(x, y, cw, ch, 10);
+        noStroke();
+        fill(20);
+        textAlign(CENTER, CENTER);
+        textSize(30);
+        text(i + 1, x + cw / 2, y + 32);
+        textSize(13.5);
+        text(LEVELS[i].name, x + cw / 2, y + 66);
+        textSize(11.5);
+        fill(best !== undefined ? color(30, 130, 70) : color(120));
+        text(best !== undefined ? "✓ Best " + fmtTime(best) : "Not cleared", x + cw / 2, y + 90);
+        let idx = i;
+        uiRects.push({ x, y, w: cw, h: ch, action: () => startLevel(idx) });
+    }
+    let by = startY + rows * (ch + 14) + 10;
+    addButton(width / 2 - 170, min(by, height - 110), 160, 36, "← Back to sandbox", color(255), exitToSandbox);
+    addButton(width / 2 + 10, min(by, height - 110), 160, 36, "🏆 Leaderboard", color(255, 236, 160), () => openLeaderboard(0));
+}
+</script>
+</body>
+</html>
